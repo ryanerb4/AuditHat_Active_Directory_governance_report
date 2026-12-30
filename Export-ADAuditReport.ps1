@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    AuditHat - Active Directory and Group Policy audit report. Version 3.15.0
+    AuditHat - Active Directory and Group Policy audit report. Version 3.17.0
     https://audithat.com
 
     Produces a detailed HTML review of every GPO in the domain, plus a separate
@@ -25,8 +25,9 @@
       Focus areas       - which GPOs configure each area auditors ask about
       Privileged groups - Administrators / Domain / Enterprise / Schema Admins
       Logon restrictions- per-user logon hours (7x24 grid), workstations, expiry
-      Service accounts  - what looks like a service account, and whether it is
-                          restricted from interactive logon
+      Service accounts  - what looks like a service account, whether it is
+                          restricted from interactive logon, and how it scores
+                          against the service account standard
       All users         - the complete user account inventory
       All GPOs          - the full nested inventory with search
       Scope index       - every link in the domain, by container
@@ -206,7 +207,7 @@ $Branding = @{
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
-$script:ScriptVersion = '3.15.0'
+$script:ScriptVersion = '3.17.0'
 $script:ScriptName    = 'Export-ADAuditReport.ps1'
 
 # ---- resolve the branding block into what the rest of the script uses
@@ -513,8 +514,8 @@ $script:Recommendations = @{
     'priv-pne'         = 'Review the administrative accounts. Remove "Password never expires" from interactive admin accounts. Move service accounts to group Managed Service Accounts (gMSA) where the application supports it; where it does not, document the exception and rotate the password on a defined schedule.'
     'stale-users'      = 'Review each account with the account owner or their manager. Disable accounts that are no longer needed and delete them after the retention period in the deprovisioning procedure.'
     'stale-computers'  = 'Confirm each computer has been retired or replaced, then disable and remove the account. Reconcile against the hardware asset inventory.'
-    'svc-interactive'  = 'Restrict these accounts, or convert them to managed service accounts. To restrict: put the service accounts in a security group and add that group to "Deny log on locally" and "Deny log on through Remote Desktop Services" in a GPO linked where they could otherwise sign in - leaving "Log on as a service" and "Log on as a batch job" in place, because services and scheduled tasks need those and removing them stops the application. To convert: a group Managed Service Account (gMSA) has its password owned by Active Directory, which generates it at 240 random characters and ROTATES IT AUTOMATICALLY every 30 days by default, releasing it only to the hosts you authorise. Nobody ever knows the password, it cannot be typed at a logon prompt, and it never needs manual rotation - which also removes the password-never-expires exception. The domain needs a KDS root key and the application must support gMSA (SQL Server, IIS application pools and scheduled tasks do; many third-party applications do not). Where neither is possible, document the exception and rotate the password on a defined schedule.'
-    'svc-nopolicy'     = 'Create a GPO that denies interactive logon to service and administrative accounts: add the relevant security groups to "Deny log on locally" and "Deny log on through Remote Desktop Services", linked to the workstation and server OUs. Without it the Windows defaults apply and any enabled account can sign in at a console wherever it has access.'
+    'svc-interactive'  = 'Restrict these accounts, or convert them to managed service accounts. To restrict: put the service accounts in a security group and add that group to "Deny log on locally" and "Deny log on through Remote Desktop Services" in a GPO linked where they could otherwise sign in - leaving "Log on as a service" and "Log on as a batch job" in place, because services and scheduled tasks need those and removing them stops the application. To convert: a group Managed Service Account (gMSA) has its password owned by Active Directory, which generates it at 240 random characters and ROTATES IT AUTOMATICALLY every 30 days by default, releasing it only to the hosts you authorise. Nobody ever knows the password, it cannot be typed at a logon prompt, and it never needs manual rotation - which also removes the password-never-expires exception. The domain needs a KDS root key and the application must support gMSA (SQL Server, IIS application pools and scheduled tasks do; many third-party applications do not). Where neither is possible, document the exception and rotate the password on a defined schedule. The change request carries the full service account standard so the remaining controls can be applied in the same change.'
+    'svc-nopolicy'     = 'Create a GPO that denies interactive logon to service and administrative accounts: add the relevant security groups to "Deny log on locally" and "Deny log on through Remote Desktop Services", linked to the workstation and server OUs. Without it the Windows defaults apply and any enabled account can sign in at a console wherever it has access. Apply the rest of the service account standard in the change request at the same time.'
     'unlinked'         = 'Review each unlinked GPO. Delete those that are obsolete; for any kept deliberately, record why in the GPO description.'
 }
 
@@ -1109,13 +1110,15 @@ function Get-DirUsers {
         if ($Server) { $adp['Server'] = $Server }
         $props = @('Enabled', 'LastLogonDate', 'PasswordLastSet', 'PasswordNeverExpires',
                    'whenCreated', 'Description', 'logonHours', 'LogonWorkstations', 'AccountExpirationDate',
-                   'ServicePrincipalNames')
+                   'ServicePrincipalNames', 'userAccountControl', 'manager',
+                   'msDS-SupportedEncryptionTypes', 'msDS-AllowedToDelegateTo')
         $out = @(Get-ADUser -Filter * -Properties $props @adp)
     }
     elseif ($script:AdMode -eq 'LDAP') {
         $props = @('samaccountname', 'name', 'displayname', 'distinguishedname', 'useraccountcontrol',
                    'lastlogontimestamp', 'pwdlastset', 'accountexpires', 'whencreated', 'description',
-                   'logonhours', 'userworkstations', 'serviceprincipalname')
+                   'logonhours', 'userworkstations', 'serviceprincipalname', 'manager',
+                   'msds-supportedencryptiontypes', 'msds-allowedtodelegateto')
         $filter = '(&(objectCategory=person)(objectClass=user))'
         foreach ($r in (Invoke-LdapSearch -Root $script:LdapRoot -Filter $filter -Props $props)) {
 
@@ -1140,6 +1143,10 @@ function Get-DirUsers {
                 logonHours            = (Get-LdapVal $r 'logonhours')
                 LogonWorkstations     = [string](Get-LdapVal $r 'userworkstations')
                 ServicePrincipalNames = @(Get-LdapVals $r 'serviceprincipalname')
+                userAccountControl    = $uac
+                manager               = [string](Get-LdapVal $r 'manager')
+                'msDS-SupportedEncryptionTypes' = (Get-LdapVal $r 'msds-supportedencryptiontypes')
+                'msDS-AllowedToDelegateTo'      = @(Get-LdapVals $r 'msds-allowedtodelegateto')
             }
         }
     }
@@ -1290,6 +1297,7 @@ function Get-LdapPsos {
             LockWindow   = (ConvertFrom-AdInterval (Get-LdapVal $r 'msds-lockoutobservationwindow'))
             Reversible   = (Get-LdapVal $r 'msds-passwordreversibleencryptionenabled')
             AppliesTo    = ($applies -join ', ')
+            AppliesToList = @($applies)
         }
     }
     return $out
@@ -1478,6 +1486,32 @@ function Get-ScheduleSummary {
     return ($parts -join ' &middot; ')
 }
 
+function Get-LogonHoursBytes {
+    <# The raw 21-byte logonHours value, or $null when the attribute is not set. #>
+    param($User)
+    $pp = $User.PSObject.Properties['logonHours']
+    if (-not $pp -or -not $pp.Value) { return $null }
+    $b = $null
+    try { $b = [byte[]]$pp.Value } catch { return $null }
+    if ($null -eq $b -or $b.Length -lt 21) { return $null }
+    return , $b
+}
+
+function Test-LogonHoursDenyAll {
+    <#
+      True when logonHours is set and all 168 bits are 0. The domain controller
+      then refuses every authentication by the account at any hour - interactive,
+      Remote Desktop, network, service and scheduled task alike - so the account
+      cannot be used while still showing as enabled. Some administrators apply
+      this deliberately as a "no interactive logon" control.
+    #>
+    param($User)
+    $b = Get-LogonHoursBytes $User
+    if ($null -eq $b) { return $false }
+    foreach ($x in $b) { if ($x -ne 0) { return $false } }
+    return $true
+}
+
 function Get-UserLogonRestrictions {
     <#
       Every user account that is limited in WHEN it may sign in (logonHours),
@@ -1488,18 +1522,18 @@ function Get-UserLogonRestrictions {
     param([string]$Server, [int]$OffsetHours)
 
     $users = @(Get-DirUsers -Server $Server)
-    $rows = @()
+    $rows  = @()
+    $allOn = @()   # schedule saved, but every hour allowed - not a restriction
 
     foreach ($u in $users) {
 
         # --- when may this account sign in?
-        $bytes = $null
-        $pp = $u.PSObject.Properties['logonHours']
-        if ($pp -and $pp.Value) { try { $bytes = [byte[]]$pp.Value } catch { $bytes = $null } }
+        $bytes = Get-LogonHoursBytes $u
 
         $map = $null
         $allowed = 168
-        if ($bytes -and $bytes.Length -ge 21) {
+        $scheduleSet = ($null -ne $bytes)
+        if ($scheduleSet) {
             $m = ConvertFrom-LogonHours -Bytes $bytes -OffsetHours $OffsetHours
             $a = @($m | Where-Object { $_ }).Count
             if ($a -lt 168) { $map = $m; $allowed = $a }
@@ -1514,6 +1548,20 @@ function Get-UserLogonRestrictions {
         $ep = $u.PSObject.Properties['AccountExpirationDate']
         if ($ep -and $ep.Value) { $exp = $ep.Value }
 
+        # A schedule that allows all 168 hours is what AD stores when the Logon
+        # Hours dialog is saved unchanged, or when a restriction is later cleared.
+        # It is not a restriction, so it is listed separately - that lets the
+        # report be reconciled with tools that print every populated logonHours.
+        if ($scheduleSet -and $null -eq $map) {
+            $allOn += [pscustomobject]@{
+                Name      = $u.Name
+                Sam       = $u.SamAccountName
+                Enabled   = [bool]$u.Enabled
+                OU        = ($u.DistinguishedName -split ',', 2)[1]
+                LastLogon = (Get-Prop $u 'LastLogonDate')
+            }
+        }
+
         if ($null -eq $map -and -not $ws -and $null -eq $exp) { continue }
 
         $rows += [pscustomobject]@{
@@ -1522,6 +1570,7 @@ function Get-UserLogonRestrictions {
             Enabled        = [bool]$u.Enabled
             OU             = ($u.DistinguishedName -split ',', 2)[1]
             Map            = $map
+            ScheduleSet    = $scheduleSet
             AllowedHours   = $allowed
             HourRestricted = ($null -ne $map)
             NeverAllowed   = (($null -ne $map) -and ($allowed -eq 0))
@@ -1532,7 +1581,7 @@ function Get-UserLogonRestrictions {
         }
     }
 
-    [pscustomobject]@{ Total = $users.Count; Rows = @($rows | Sort-Object Name) }
+    [pscustomobject]@{ Total = $users.Count; Rows = @($rows | Sort-Object Name); AllHoursRows = @($allOn | Sort-Object Name) }
 }
 
 # ------------------------------------------------- privileged group report --
@@ -1923,6 +1972,7 @@ if ($adAvailable) {
                 LockWindow   = $pso.LockoutObservationWindow
                 Reversible   = $pso.ReversibleEncryptionEnabled
                 AppliesTo    = ($applies -join ', ')
+                AppliesToList = @($applies)
             }
         }
         }
@@ -1982,6 +2032,71 @@ $script:ServiceAccountNamePatterns = @(
 )
 # Words in the description that suggest the account runs something
 $script:ServiceAccountDescPattern = 'service account|service acct|\bservice\b|scheduled task|application account|integration|api |daemon|unattended'
+
+# ---- the service account standard
+# Every service account is scored against the controls marked Scored = $true.
+# The whole list is printed as the standard on the Service accounts view and is
+# appended to every service-account change request in the committee review.
+# Edit the thresholds and wording here to match the institution's own standard.
+$script:SvcPasswordMaxAgeDays = 365                                    # rotate at least this often
+$script:SvcMinPasswordLength  = 25                                     # length the PSO should enforce
+$script:SvcGroupName          = 'SG-ServiceAccounts-DenyInteractive'   # suggested group name, used in the wording
+
+$script:ServiceAccountStandard = @(
+    [pscustomobject]@{ Id = 'gmsa'; Scored = $false; Short = 'gMSA'
+        Title = 'Use a group Managed Service Account (gMSA) wherever the application supports it'
+        How   = 'Active Directory generates a 240-character password, rotates it every 30 days and releases it only to the hosts you authorise. Nobody knows it and it cannot be used at a logon prompt. The domain needs a KDS root key, created once. Every control below applies to service accounts that have to remain normal user accounts.' }
+    [pscustomobject]@{ Id = 'group'; Scored = $false; Short = 'Group'
+        Title = 'Keep every service account in one OU and one security group'
+        How   = ('Create an OU for service accounts and a global security group such as {0}. The deny-logon GPO and the password policy below are applied to that group, so adding an account to the group is what brings it under the standard.' -f $script:SvcGroupName) }
+    [pscustomobject]@{ Id = 'interactive'; Scored = $true; Short = 'Interactive logon denied'
+        Title = 'Deny interactive and Remote Desktop logon'
+        How   = 'Add the group to "Deny log on locally" and "Deny log on through Remote Desktop Services" in a GPO linked to the server and workstation OUs. Leave "Log on as a service" and "Log on as a batch job" in place: services and scheduled tasks need them, and removing them stops the application.' }
+    [pscustomobject]@{ Id = 'logonto'; Scored = $true; Short = 'Limited to named hosts'
+        Title = 'Limit each account to the hosts it runs on'
+        How   = 'Set "Log On To" on the Account tab (the userWorkstations attribute) to the servers the service runs on, so a stolen password cannot be used anywhere else. Use this rather than logon hours: logon hours block every kind of sign-in, including the service itself, so an overnight job or a service restart outside the window fails.' }
+    [pscustomobject]@{ Id = 'owner'; Scored = $true; Short = 'Owner recorded'
+        Title = 'Record a named owner and purpose'
+        How   = 'Set the Manager field on the Organization tab to the person accountable for the account, and put the application and host in the description. List the account in the exception register that management approves.' }
+    [pscustomobject]@{ Id = 'rotation'; Scored = $true; Short = 'Password rotated'
+        Title = ('Change the password at least every {0} days' -f $script:SvcPasswordMaxAgeDays)
+        How   = 'Rotate on schedule and whenever someone who knew the password leaves. "Password never expires" may stay set so the service does not stop without warning, but rotation is then a scheduled, ticketed task.' }
+    [pscustomobject]@{ Id = 'pso'; Scored = $true; Short = 'Long-password policy'
+        Title = ('Apply a fine-grained password policy of {0} or more characters' -f $script:SvcMinPasswordLength)
+        How   = ('Create a password settings object (PSO) with a minimum length of {0}, applied to the service account group, so a short or guessable password cannot be set.' -f $script:SvcMinPasswordLength) }
+    [pscustomobject]@{ Id = 'privileged'; Scored = $true; Short = 'Not privileged'
+        Title = 'Keep service accounts out of privileged groups'
+        How   = 'No service account belongs in Domain Admins, Enterprise Admins, Schema Admins or Administrators. Grant only the rights the application needs, on the servers where it needs them.' }
+    [pscustomobject]@{ Id = 'kerberos'; Scored = $true; Short = 'Kerberos hardened'
+        Title = 'Harden Kerberos'
+        How   = 'Keep Kerberos pre-authentication required. For an account with a service principal name, allow AES only (msDS-SupportedEncryptionTypes = 24) so its tickets cannot be requested with RC4 and cracked offline (Kerberoasting), then reset the password so AES keys are generated.' }
+    [pscustomobject]@{ Id = 'delegation'; Scored = $true; Short = 'Delegation restricted'
+        Title = 'Restrict delegation'
+        How   = 'Tick "Account is sensitive and cannot be delegated" unless the application needs delegation. Where it does, use constrained delegation to named services. Never use "Trust this user for delegation to any service".' }
+    [pscustomobject]@{ Id = 'review'; Scored = $false; Short = 'Review'
+        Title = 'Monitor and review'
+        How   = 'Alert on interactive or Remote Desktop sign-ins by these accounts (event 4624, logon types 2 and 10). Review the list, owners and rotation dates quarterly, and disable any account that has no owner.' }
+)
+# The committee review's recommendation for accounts below the standard, and
+# the exhibit for a domain with no deny-logon GPO at all
+$script:Recommendations['svc-standard'] = ('Adopt the service account standard in the change request as the institution''s documented standard, and bring each account listed up to it: deny interactive logon, limit each account to the servers it runs on with "Log On To", record a named owner, change the password at least every {0} days under a fine-grained password policy of {1} or more characters, keep service accounts out of privileged groups, allow AES-only Kerberos and restrict delegation. Convert to a group Managed Service Account wherever the application supports it. Do not use logon hours to restrict a service account: they block the service itself as well as interactive sign-in. Record every exception with its compensating control and the owner''s approval, and review the list quarterly.' -f $script:SvcPasswordMaxAgeDays, $script:SvcMinPasswordLength)
+$script:GpoPathUra = 'Computer Configuration > Policies > Windows Settings > Security Settings > Local Policies > User Rights Assignment'
+$script:RecommendedSettings['svc-nopolicy'] = @(
+    (New-RecSetting 'Deny log on locally'                          ('{0}, plus any other non-interactive account groups' -f $script:SvcGroupName) $script:GpoPathUra 'SeDenyInteractiveLogonRight|Deny log on locally')
+    (New-RecSetting 'Deny log on through Remote Desktop Services'  ('{0}, plus any other non-interactive account groups' -f $script:SvcGroupName) $script:GpoPathUra 'SeDenyRemoteInteractiveLogonRight|Deny log on through Remote')
+)
+
+# The one-line fix for each scored control, used in the ticket for each account
+$script:SvcStandardFix = @{
+    'interactive' = ('Add to {0} (denied interactive and RDP logon)' -f $script:SvcGroupName)
+    'logonto'     = 'Set "Log On To" to the hosts the service runs on'
+    'owner'       = 'Set Manager to the accountable owner; record purpose in the description'
+    'rotation'    = 'Change the password and record the next rotation date'
+    'pso'         = ('Bring under a PSO with a {0}+ character minimum' -f $script:SvcMinPasswordLength)
+    'privileged'  = 'Remove from privileged groups; grant only the rights the application needs'
+    'kerberos'    = 'Require pre-authentication; allow AES only, then reset the password'
+    'delegation'  = 'Tick "Account is sensitive and cannot be delegated", or use constrained delegation'
+}
 
 # The two rights that stop an account being used to sign in at a console or
 # over RDP. Everything else (log on as a service, batch job) must stay.
@@ -2140,6 +2255,105 @@ function Get-ManagedServiceAccounts {
     return $out
 }
 
+function Get-DnLeaf {
+    <# "CN=Erb\, Ryan,OU=Staff,DC=x" -> "Erb, Ryan" #>
+    param([string]$Dn)
+    if ("$Dn" -match '^CN=((?:\\,|[^,])+)') { return ($Matches[1] -replace '\\,', ',') }
+    return "$Dn"
+}
+
+function Get-ServiceAccountPsoMap {
+    <#
+      Lower-case sAMAccountName or name -> the PSO that wins for it (lowest
+      precedence), from each PSO's applies-to list: the account named directly,
+      or a member, at any depth, of a group that is named.
+    #>
+    param([string]$Server, $Psos)
+    $map = @{}
+    foreach ($p in @($Psos | Where-Object { $_ })) {
+        $prec = 0; [void][int]::TryParse("$($p.Precedence)", [ref]$prec)
+        $targets = @()
+        if ($p.PSObject.Properties['AppliesToList']) { $targets = @($p.AppliesToList) }
+        elseif ($p.AppliesTo) { $targets = @("$($p.AppliesTo)" -split ',\s*') }
+        foreach ($t in @($targets | Where-Object { $_ })) {
+            $leaf = "$t".Trim().ToLower()
+            $hit = @($leaf) + @(Get-GroupMemberSams -Server $Server -GroupName $leaf)
+            foreach ($k in $hit) {
+                if (-not $map.ContainsKey($k) -or $prec -lt $map[$k].Prec) {
+                    $map[$k] = [pscustomobject]@{ Name = "$($p.Name)"; Prec = $prec; MinLength = $p.MinLength }
+                }
+            }
+        }
+    }
+    return $map
+}
+
+function Test-ServiceAccountStandard {
+    <#
+      Scores one service account against the scored controls in
+      $script:ServiceAccountStandard. Returns one row per control:
+      Id, Short, Pass, Note. Managed accounts meet every control by design.
+    #>
+    param($Account, $PsoMap)
+
+    $a = $Account
+    $managed = ($a.Kind -ne 'User account')
+    $uac = 0; [void][int]::TryParse("$($a.Uac)", [ref]$uac)
+    $out = @()
+    foreach ($c in @($script:ServiceAccountStandard | Where-Object { $_.Scored })) {
+        $pass = $false; $note = ''
+        # a managed account meets every control by design - except privilege, which is still a choice
+        if ($managed -and $c.Id -ne 'privileged') { $out += [pscustomobject]@{ Id = $c.Id; Short = $c.Short; Pass = $true; Note = ('Managed ({0})' -f $a.Kind) }; continue }
+        switch ($c.Id) {
+            'interactive' {
+                $pass = ($a.Status -eq 'Restricted')
+                $note = switch ($a.Status) { 'Restricted' { 'Denied local and RDP logon' } 'Partly restricted' { 'Only one of the two deny rights applies' } default { 'Nothing denies interactive logon' } }
+            }
+            'logonto' {
+                $pass = (@($a.LogonTo).Count -gt 0)
+                $note = if ($pass) { ('Log On To: {0}' -f (@($a.LogonTo) -join ', ')) } else { 'Can sign in on any computer' }
+            }
+            'owner' {
+                $pass = [bool]$a.Owner
+                $note = if ($pass) { ('Manager: {0}' -f $a.Owner) } else { 'Manager field is empty' }
+            }
+            'rotation' {
+                $pass = ($null -ne $a.PwdAgeDays -and $a.PwdAgeDays -le $script:SvcPasswordMaxAgeDays)
+                $note = if ($null -eq $a.PwdAgeDays) { 'Password has never been set' } else { ('Changed {0} days ago' -f $a.PwdAgeDays) }
+            }
+            'pso' {
+                $k1 = "$($a.Sam)".ToLower(); $k2 = "$($a.Name)".ToLower()
+                $pso = if ($PsoMap.ContainsKey($k1)) { $PsoMap[$k1] } elseif ($k2 -and $PsoMap.ContainsKey($k2)) { $PsoMap[$k2] } else { $null }
+                $len = 0; if ($pso) { [void][int]::TryParse("$($pso.MinLength)", [ref]$len) }
+                $pass = ($null -ne $pso -and $len -ge $script:SvcMinPasswordLength)
+                $note = if ($null -eq $pso) { 'Domain policy only - no PSO applies' } else { ('PSO {0}: minimum {1} characters' -f $pso.Name, $len) }
+            }
+            'privileged' {
+                $pass = (-not $a.Privileged)
+                $note = if ($pass) { 'Not in a privileged group' } else { ('Member of {0}' -f $a.Privileged) }
+            }
+            'kerberos' {
+                $enc = 0; $encSet = [int]::TryParse("$($a.EncTypes)", [ref]$enc)
+                if ($uac -band 0x400000)     { $pass = $false; $note = 'Pre-authentication not required (AS-REP roastable)' }
+                elseif ($uac -band 0x200000) { $pass = $false; $note = 'Use DES encryption only' }
+                elseif (@($a.Spns).Count -eq 0) { $pass = $true; $note = 'No service principal name - not Kerberoastable' }
+                elseif (-not $encSet -or $enc -eq 0) { $pass = $false; $note = 'Has an SPN; encryption types not set, so RC4 is allowed' }
+                elseif ($enc -band 0x4)      { $pass = $false; $note = 'Has an SPN; RC4 is allowed' }
+                elseif (-not ($enc -band 0x18)) { $pass = $false; $note = 'Has an SPN; AES is not enabled' }
+                else { $pass = $true; $note = 'Has an SPN; AES only' }
+            }
+            'delegation' {
+                if ($uac -band 0x80000)       { $pass = $false; $note = 'Unconstrained delegation - trusted for delegation to any service' }
+                elseif ($uac -band 0x100000)  { $pass = $true;  $note = 'Sensitive and cannot be delegated' }
+                elseif (@($a.DelegateTo).Count -gt 0 -or ($uac -band 0x1000000)) { $pass = $true; $note = ('Constrained delegation to {0} service(s)' -f @($a.DelegateTo).Count) }
+                else { $pass = $false; $note = 'Not marked sensitive and cannot be delegated' }
+            }
+        }
+        $out += [pscustomobject]@{ Id = $c.Id; Short = $c.Short; Pass = [bool]$pass; Note = $note }
+    }
+    return $out
+}
+
 function Get-ServiceAccountReview {
     <#
       Finds the accounts that look like service accounts, then works out whether
@@ -2148,12 +2362,12 @@ function Get-ServiceAccountReview {
       Checked = $false means the directory could not be read - which is not the
       same as "there are none", and the report says so.
     #>
-    param([string]$Server, $Records, [int]$StaleDays)
+    param([string]$Server, $Records, [int]$StaleDays, $Psos)
 
     $res = [pscustomobject]@{
         Checked = $false; Error = ''
         Accounts = @(); Rights = @(); DenyGpos = @(); AllowGpos = @()
-        AnyDenyPolicy = $false; Unrestricted = 0; Managed = 0
+        AnyDenyPolicy = $false; Unrestricted = 0; Managed = 0; BelowStandard = 0
     }
 
     # ---- which GPOs set the interactive logon rights
@@ -2224,6 +2438,12 @@ function Get-ServiceAccountReview {
                 Description = $desc
                 Privileged = (Get-PrivGroupsTextSafe $samL)
                 Hosts = @()
+                DenyAllHours = (Test-LogonHoursDenyAll $u)
+                LogonTo    = @(("$(Get-Prop $u 'LogonWorkstations')" -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                Owner      = $(if (Get-Prop $u 'manager') { Get-DnLeaf ([string](Get-Prop $u 'manager')) } else { '' })
+                Uac        = (Get-Prop $u 'userAccountControl')
+                EncTypes   = (Get-Prop $u 'msDS-SupportedEncryptionTypes')
+                DelegateTo = @(@(Get-Prop $u 'msDS-AllowedToDelegateTo') | Where-Object { $_ })
             }
         }
 
@@ -2240,6 +2460,8 @@ function Get-ServiceAccountReview {
                 LastLogon = $null; Description = $m.Description
                 Privileged = (Get-PrivGroupsTextSafe ("$($m.Sam)".ToLower()))
                 Hosts = @($m.Hosts)
+                DenyAllHours = $false
+                LogonTo = @(); Owner = ''; Uac = $null; EncTypes = $null; DelegateTo = @()
             }
         }
     }
@@ -2247,6 +2469,10 @@ function Get-ServiceAccountReview {
         $res.Error = $_.Exception.Message
         return $res
     }
+
+    # ---- which fine-grained password policy each account falls under
+    $psoMap = @{}
+    try { $psoMap = Get-ServiceAccountPsoMap -Server $Server -Psos $Psos } catch { }
 
     # ---- restriction status per account
     $out = @()
@@ -2256,11 +2482,16 @@ function Get-ServiceAccountReview {
         if ($catchAll.Count -gt 0) { $by += $catchAll }
         if ($deniedDirect.ContainsKey($samL)) { $by += $deniedDirect[$samL] }
         if ($deniedVia.ContainsKey($samL))    { $by += $deniedVia[$samL] }
+        if ($a.DenyAllHours) { $by += 'Logon hours deny every hour (no interactive, remote, network or service logon at any time)' }
         $by = @($by | Select-Object -Unique)
 
         $status = 'Not restricted'
         if ($a.Kind -eq 'gMSA' -or $a.Kind -eq 'sMSA') {
             $status = 'Managed - cannot log on interactively'
+        }
+        elseif ($a.DenyAllHours) {
+            # Every hour denied: the DC refuses the logon outright, whatever its type.
+            $status = 'Restricted'
         }
         elseif ($by.Count -gt 0) {
             $hasLocal = (@($by | Where-Object { $_ -match 'Deny log on locally' }).Count -gt 0)
@@ -2268,17 +2499,27 @@ function Get-ServiceAccountReview {
             $status = if ($hasLocal -and $hasRdp) { 'Restricted' } else { 'Partly restricted' }
         }
 
-        $out += [pscustomobject]@{
+        $row = [pscustomobject]@{
             Sam = $a.Sam; Name = $a.Name; OU = $a.OU; Enabled = $a.Enabled; Kind = $a.Kind
             Evidence = $a.Evidence; Spns = $a.Spns; PwdLastSet = $a.PwdLastSet; PwdAgeDays = $a.PwdAgeDays
             LastLogon = $a.LastLogon; Description = $a.Description; Privileged = $a.Privileged
-            Hosts = $a.Hosts; Status = $status; RestrictedBy = $by
+            Hosts = $a.Hosts; Status = $status; RestrictedBy = $by; DenyAllHours = $a.DenyAllHours
+            LogonTo = $a.LogonTo; Owner = $a.Owner; Uac = $a.Uac; EncTypes = $a.EncTypes; DelegateTo = $a.DelegateTo
+            Standard = @(); StdMet = 0; StdTotal = 0; Gaps = @()
         }
+        # ---- score it against the service account standard
+        $std = @(Test-ServiceAccountStandard -Account $row -PsoMap $psoMap)
+        $row.Standard = $std
+        $row.StdTotal = $std.Count
+        $row.StdMet   = @($std | Where-Object { $_.Pass }).Count
+        $row.Gaps     = @($std | Where-Object { -not $_.Pass } | ForEach-Object { $_.Id })
+        $out += $row
     }
 
     $res.Accounts     = @($out | Sort-Object @{ e = { @{ 'Not restricted' = 0; 'Partly restricted' = 1; 'Restricted' = 2 }[$_.Status] } }, Sam)
     $res.Unrestricted = @($out | Where-Object { $_.Status -eq 'Not restricted' -and $_.Enabled }).Count
     $res.Managed      = @($out | Where-Object { $_.Kind -ne 'User account' }).Count
+    $res.BelowStandard = @($out | Where-Object { $_.Enabled -and @($_.Gaps).Count -gt 0 }).Count
     return $res
 }
 
@@ -2324,6 +2565,7 @@ if ($adAvailable) {
                 Created      = $wc
                 Description  = [string](Get-Prop $u 'Description')
                 Spns         = @(@(Get-Prop $u 'ServicePrincipalNames') | Where-Object { $_ }).Count
+                DenyAllHours = (Test-LogonHoursDenyAll $u)
             }
         }
         $userInv.Rows    = @($invRows | Sort-Object Sam)
@@ -2338,7 +2580,7 @@ else { $userInv.Error = $script:AdSkipReason }
 $svcReview = $null
 if (-not $SkipServiceAccounts -and $adAvailable) {
     Write-Step 'Reviewing service accounts and interactive logon restrictions'
-    try { $svcReview = Get-ServiceAccountReview -Server $Server -Records $records -StaleDays $StaleUserDays }
+    try { $svcReview = Get-ServiceAccountReview -Server $Server -Records $records -StaleDays $StaleUserDays -Psos $psos }
     catch { Write-Warn ("Service account review failed: {0}" -f $_.Exception.Message) }
 }
 if ($null -eq $svcReview) {
@@ -2348,7 +2590,7 @@ if ($null -eq $svcReview) {
                   elseif (-not $adAvailable) { 'Active Directory was not reachable.' }
                   else { 'The review did not run.' })
         Accounts = @(); Rights = @(); DenyGpos = @(); AllowGpos = @()
-        AnyDenyPolicy = $false; Unrestricted = 0; Managed = 0
+        AnyDenyPolicy = $false; Unrestricted = 0; Managed = 0; BelowStandard = 0
     }
 }
 
@@ -2518,6 +2760,17 @@ table.grid tr:last-child td{border-bottom:none}
 #view-svcacct .missing{margin-left:0;font-weight:400;line-height:1.55;padding:11px 13px}
 #view-svcacct .missing b{font-weight:700}
 #view-svcacct td.bad{color:var(--bad)} #view-svcacct td.warn{color:var(--warn)} #view-svcacct td.ok{color:var(--ok)}
+.stdbar{display:flex;gap:2px;margin:5px 0 3px}
+.stdbar i{width:10px;height:10px;border-radius:2px;background:var(--ok);-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.stdbar i.n{background:var(--bad)}
+.meter{height:6px;max-width:160px;border-radius:3px;background:var(--chip);overflow:hidden;margin-top:6px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.meter i{display:block;height:100%;background:var(--ok)}
+.stdlist{list-style:none;counter-reset:std;margin:0;padding:0}
+.stdlist li{counter-increment:std;position:relative;padding:11px 0 11px 36px;border-bottom:1px solid var(--line);break-inside:avoid}
+.stdlist li:last-child{border-bottom:none}
+.stdlist li::before{content:counter(std);position:absolute;left:0;top:11px;width:24px;height:24px;border-radius:6px;background:var(--accent);color:var(--onacc);font:700 12.5px/24px "Segoe UI",sans-serif;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.stdlist .t{font-weight:600;font-size:13.5px;display:flex;flex-wrap:wrap;gap:9px;align-items:center}
+.stdlist .h{color:var(--mut);font-size:12.5px;margin-top:4px;line-height:1.55}
 
 .tblbar input[type=search]{flex:1 1 280px;min-width:200px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
 .tblbar select,.tblbar button{padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);cursor:pointer}
@@ -2769,9 +3022,12 @@ function applySvcFilter(){
   if (!q) return;
   var term = norm(q.value).trim();
   var onlyUn = document.getElementById('fSvcUn').checked;
+  var gapEl = document.getElementById('fSvcGap');
+  var onlyGap = gapEl ? gapEl.checked : false;
   document.querySelectorAll('#tbl-svc .svcrow').forEach(function(r){
     var ok = (term === '') || norm(r.innerText).indexOf(term) >= 0;
     if (ok && onlyUn && r.dataset.un !== '1') ok = false;
+    if (ok && onlyGap && r.dataset.gap !== '1') ok = false;
     r.style.display = ok ? '' : 'none';
   });
 }
@@ -2869,6 +3125,7 @@ document.addEventListener('DOMContentLoaded', function(){
   if (document.getElementById('qSvc')) {
     document.getElementById('qSvc').addEventListener('input', applySvcFilter);
     document.getElementById('fSvcUn').addEventListener('change', applySvcFilter);
+    if (document.getElementById('fSvcGap')) document.getElementById('fSvcGap').addEventListener('change', applySvcFilter);
   }
   if (document.getElementById('qLogon')) {
     document.getElementById('qLogon').addEventListener('input', applyLogonFilter);
@@ -3221,7 +3478,7 @@ else {
         @{ N = $logonScan.Total; L = 'Users examined';         F = 'all';   D = '1'; T = 'Show every restricted account, including disabled ones' },
         @{ N = $lrLive.Count;    L = 'Restricted &amp; enabled'; F = 'all'; D = '0'; T = 'Show the enabled accounts that carry a restriction' },
         @{ N = $lrHours.Count;   L = 'Hour restricted';        F = 'hours'; D = '0'; T = 'Show only accounts limited by logon hours' },
-        @{ N = $lrNever.Count;   L = 'Can never sign in';      F = 'never'; D = '0'; T = 'Show only accounts whose schedule denies every hour' },
+        @{ N = $lrNever.Count;   L = 'Can never sign in';      F = 'never'; D = '0'; T = 'Show only accounts whose schedule denies every hour - no interactive logon, or any other kind' },
         @{ N = $lrWs.Count;      L = 'Workstation restricted'; F = 'ws';    D = '0'; T = 'Show only accounts limited to named computers' },
         @{ N = $lrExp.Count;     L = 'Account expires';        F = 'exp';   D = '0'; T = 'Show only accounts with an expiry date' },
         @{ N = $lrDis.Count;     L = 'Disabled (hidden)';      F = 'dis';   D = '1'; T = 'Show only the disabled accounts that carry a restriction' }
@@ -3234,6 +3491,10 @@ else {
             A ("<div class='stat statf' data-f='{2}' data-dis='{3}' role='button' tabindex='0' title='{4}'><b>{0}</b><span>{1}</span></div>" -f `
                 $t.N, $t.L, $t.F, $t.D, (HtmlEnc $t.T))
         }
+    }
+    $lrAllOn = @($logonScan.AllHoursRows)
+    if ($lrAllOn.Count -gt 0) {
+        A ("<div class='stat' title='Informational. A logon-hour schedule is saved for these accounts but it allows all 168 hours, so it is not a restriction and is not counted in the other tiles.'><b>{0}</b><span>Schedule set, all hours allowed</span></div>" -f $lrAllOn.Count)
     }
     A '</div>'
 
@@ -3254,7 +3515,7 @@ else {
         A '<select id="fLogon">'
         A '<option value="all">All restricted accounts</option>'
         A '<option value="hours">Hour restricted</option>'
-        A '<option value="never">Can never sign in</option>'
+        A '<option value="never">Can never sign in (every hour denied)</option>'
         A '<option value="ws">Workstation restricted</option>'
         A '<option value="exp">Account expires</option>'
         A '<option value="dis">Disabled accounts only</option>'
@@ -3294,7 +3555,7 @@ else {
 
             A '<div class="lhwho"><h4>'
             A (HtmlEnc $lr.Name)
-            if ($lr.NeverAllowed)        { A '<span class="badge bad">Can never sign in</span>' }
+            if ($lr.NeverAllowed)        { A '<span class="badge bad" title="Every hour is denied: the domain controller refuses every sign-in by this account - interactive, Remote Desktop, network, service and scheduled task">Can never sign in</span>' }
             elseif ($lr.HourRestricted)  { A ("<span class='badge warn'>{0} of 168 hours</span>" -f $lr.AllowedHours) }
             if ($lr.Workstations)        { A '<span class="badge warn">Workstation limited</span>' }
             if ($null -ne $lr.Expires)   { A '<span class="badge warn">Expires</span>' }
@@ -3304,6 +3565,9 @@ else {
 
             A '<div class="lhmeta">'
             A ("<div><b>Allowed hours</b>{0}</div>" -f $lr.Summary)
+            if ($lr.NeverAllowed) {
+                A '<div><b>Effect</b>No interactive logon &ndash; or any other kind. With every hour denied, the domain controller refuses sign-in at a console, over Remote Desktop, across the network and as a service or scheduled task. An enabled account in this state is in effect disabled.</div>'
+            }
             A ("<div><b>Workstations</b>{0}</div>" -f `
                 $(if ($lr.Workstations) { (HtmlEnc $lr.Workstations) } else { 'Any computer in the domain' }))
             if ($null -ne $lr.Expires)   { A ("<div><b>Account expires</b>{0:yyyy-MM-dd}</div>" -f $lr.Expires) }
@@ -3328,6 +3592,9 @@ else {
                 }
                 A '</div>'
             }
+            elseif ($lr.ScheduleSet) {
+                A '<div class="lhnohours">Schedule saved but every hour allowed &ndash; may sign in at any time</div>'
+            }
             else {
                 A '<div class="lhnohours">No hour restriction &ndash; may sign in at any time</div>'
             }
@@ -3335,6 +3602,23 @@ else {
             A '</div>'
         }
         A '</div>'
+    }
+
+    # ---- informational: a schedule is saved but it allows every hour
+    if ($lrAllOn.Count -gt 0) {
+        A '<div class="area" id="lh-allon" style="margin-top:14px">'
+        A ("<h3><span class='badge'>Informational</span> {0} account(s) have a logon-hour schedule saved that allows every hour</h3>" -f $lrAllOn.Count)
+        A '<div class="hint" style="margin-left:0">These accounts are <b>not</b> restricted and are not counted above. Active Directory writes a schedule of all 168 hours when the Logon Hours dialog is saved without changes, or when an earlier restriction is cleared. Tools that print every account with a populated logonHours attribute will list these as restricted; this report does not. No action is needed unless the account was meant to be restricted.</div>'
+        A '<details class="grow" style="margin-top:8px"><summary><span class="gname">Show the accounts</span></summary>'
+        A '<table class="tbl"><tr><th>Account</th><th>Name</th><th>State</th><th>Last logon</th><th>OU</th></tr>'
+        foreach ($x in $lrAllOn) {
+            A ("<tr><td class='mono'>{0}</td><td>{1}</td><td>{2}</td><td class='days'>{3}</td><td class='mono'>{4}</td></tr>" -f `
+                (HtmlEnc $x.Sam), (HtmlEnc $x.Name), `
+                $(if ($x.Enabled) { 'Enabled' } else { '<span class="badge">Disabled</span>' }), `
+                $(if ($x.LastLogon) { ([datetime]$x.LastLogon).ToString('yyyy-MM-dd') } else { 'Never' }), `
+                (HtmlEnc $x.OU))
+        }
+        A '</table></details></div>'
     }
 }
 A '</section>'
@@ -3354,9 +3638,15 @@ else {
     $svcPart   = @($svcAll | Where-Object { $_.Status -eq 'Partly restricted' })
     $svcMgd    = @($svcAll | Where-Object { $_.Kind -ne 'User account' })
     $denyApply = @($svcReview.DenyGpos | Where-Object { $_.Applying })
+    $svcLive   = @($svcAll | Where-Object { $_.Enabled })
+    $svcMeet   = @($svcLive | Where-Object { @($_.Gaps).Count -eq 0 })
+    $stdScored = @($script:ServiceAccountStandard | Where-Object { $_.Scored })
+    $stdNum    = @{}
+    $i = 0; foreach ($sc in $script:ServiceAccountStandard) { $i++; $stdNum[$sc.Id] = $i }
 
     A '<div class="stats">'
     A ("<div class='stat'><b>{0}</b><span>Look like service accounts</span></div>" -f $svcAll.Count)
+    A ("<div class='stat'><b style='color:{2}'>{0} of {1}</b><span>Enabled accounts meeting the standard</span></div>" -f $svcMeet.Count, $svcLive.Count, $(if ($svcMeet.Count -lt $svcLive.Count) { 'var(--warn)' } else { 'var(--ok)' }))
     A ("<div class='stat'><b style='color:{1}'>{0}</b><span>Not restricted</span></div>" -f $svcUnres.Count, $(if ($svcUnres.Count -gt 0) { 'var(--bad)' } else { 'var(--ok)' }))
     A ("<div class='stat'><b>{0}</b><span>Partly restricted</span></div>" -f $svcPart.Count)
     A ("<div class='stat'><b>{0}</b><span>Managed (gMSA / sMSA)</span></div>" -f $svcMgd.Count)
@@ -3386,17 +3676,38 @@ else {
         }
     }
 
+    # ---- the standard, control by control
+    if ($svcLive.Count -gt 0) {
+        A '<h2>Against the service account standard</h2>'
+        A '<div class="sub">How the enabled accounts below measure against each control in the standard. A gMSA or sMSA meets every control by design except privilege. The full standard, with how to apply each control, is at the foot of this view.</div>'
+        A '<table class="grid stdcard"><thead><tr><th style="width:5%">#</th><th style="width:30%">Control</th><th style="width:20%">Meeting it</th><th>Not meeting it</th></tr></thead><tbody>'
+        foreach ($sc in $stdScored) {
+            $miss = @($svcLive | Where-Object { @($_.Gaps) -contains $sc.Id })
+            $met  = $svcLive.Count - $miss.Count
+            $pct  = [int][math]::Round(100 * $met / [math]::Max(1, $svcLive.Count))
+            $who  = '<span class="badge ok">All meet it</span>'
+            if ($miss.Count -gt 0) {
+                $names = (@($miss | Select-Object -First 8 | ForEach-Object { HtmlEnc $_.Sam }) -join ', ')
+                if ($miss.Count -gt 8) { $names += (" <span class='mut'>and {0} more</span>" -f ($miss.Count - 8)) }
+                $who = ("<span class='mono' style='font-size:12px'>{0}</span>" -f $names)
+            }
+            A ("<tr><td class='mut'>{0}</td><td><b>{1}</b><div class='mut' style='font-size:11.5px'>{2}</div></td><td><b>{3} of {4}</b><div class='meter'><i style='width:{5}%'></i></div></td><td>{6}</td></tr>" -f `
+                $stdNum[$sc.Id], (HtmlEnc $sc.Short), (HtmlEnc $sc.Title), $met, $svcLive.Count, $pct, $who)
+        }
+        A '</tbody></table>'
+    }
+
     # ---- the accounts
     A '<h2>Accounts that look like service accounts</h2>'
     if ($svcAll.Count -eq 0) {
         A '<div class="missing">No account matched any of the service-account signals: a registered service principal name, a non-expiring password, a naming pattern, or a description mentioning a service. If you know there are service accounts here, add your naming convention to $script:ServiceAccountNamePatterns near the top of the script.</div>'
     }
     else {
-        A '<div class="tblbar"><input type="search" id="qSvc" placeholder="Filter service accounts..."><label style="color:var(--mut);display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="fSvcUn"> Only accounts that are not restricted</label>'
+        A '<div class="tblbar"><input type="search" id="qSvc" placeholder="Filter service accounts..."><label style="color:var(--mut);display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="fSvcUn"> Only accounts that are not restricted</label><label style="color:var(--mut);display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="fSvcGap"> Only accounts below the standard</label>'
         A ("<button type='button' class='btnCsv noprint' data-table='tbl-svc' data-file='ServiceAccounts-{0}-{1}.csv'>Export this view to CSV</button>" -f `
             ($Domain -replace '[^\w\.\-]', '_'), (Get-Date -Format 'yyyyMMdd'))
         A '<button type="button" class="btnPrint noprint">Print this view</button></div>'
-        A '<table class="tbl" id="tbl-svc"><tr><th>Account</th><th>Name</th><th>Type</th><th>Interactive logon</th><th>Why it was flagged</th><th>Privileged</th><th>Password age</th><th>Last logon</th><th>State</th></tr>'
+        A '<table class="tbl" id="tbl-svc"><tr><th>Account</th><th>Name</th><th>Type</th><th>Interactive logon</th><th>Standard</th><th>Why it was flagged</th><th>Privileged</th><th>Password age</th><th>Last logon</th><th>State</th></tr>'
         foreach ($s in $svcAll) {
             $stCls = switch ($s.Status) {
                 'Not restricted'    { 'bad' }
@@ -3410,27 +3721,45 @@ else {
             $kindCell = if ($s.Kind -eq 'User account') { 'User account' } else { ("<span class='badge ok'>{0}</span>" -f (HtmlEnc $s.Kind)) }
             $pwdCell  = if ($null -ne $s.PwdAgeDays) { ('{0} days' -f $s.PwdAgeDays) } else { 'Unknown' }
             if ($s.Kind -ne 'User account') { $pwdCell += '<div class="mut" style="font-size:11px">rotates automatically</div>' }
-            A ("<tr class='svcrow' data-un='{8}'><td class='mono'>{0}</td><td>{1}</td><td>{2}</td><td class='{3}'><b>{4}</b></td><td style='font-size:12px'>{5}</td><td>{6}</td><td class='days'>{7}</td><td class='days'>{9}</td><td>{10}</td></tr>" -f `
+            # one square per control, red where it falls short; the gaps spelled out underneath
+            $bar = (@($s.Standard | ForEach-Object {
+                ("<i class='{0}' title='{1}'></i>" -f $(if ($_.Pass) { 'y' } else { 'n' }), (HtmlEnc ('{0}: {1}' -f $_.Short, $_.Note)))
+            }) -join '')
+            $gapTxt = (@($s.Standard | Where-Object { -not $_.Pass } | ForEach-Object { $_.Short.ToLower() }) -join ', ')
+            $stdCell = ("<b>{0} of {1}</b><div class='stdbar'>{2}</div>" -f $s.StdMet, $s.StdTotal, $bar)
+            if ($gapTxt) { $stdCell += ("<div class='mut' style='font-size:11px'>Missing: {0}</div>" -f (HtmlEnc $gapTxt)) }
+            $isGap = $(if ($s.Enabled -and @($s.Gaps).Count -gt 0) { '1' } else { '0' })
+            A ("<tr class='svcrow' data-un='{8}' data-gap='{12}'><td class='mono'>{0}</td><td>{1}</td><td>{2}</td><td class='{3}'><b>{4}</b></td><td style='min-width:150px'>{11}</td><td style='font-size:12px'>{5}</td><td>{6}</td><td class='days'>{7}</td><td class='days'>{9}</td><td>{10}</td></tr>" -f `
                 (HtmlEnc $s.Sam), (HtmlEnc $s.Name), $kindCell, $stCls, $stTxt, `
                 (HtmlEnc ((@($s.Evidence)) -join '; ')), `
                 $(if ($s.Privileged) { ("<span class='badge bad'>{0}</span>" -f (HtmlEnc $s.Privileged)) } else { '' }), `
                 $pwdCell, `
                 $(if ($s.Status -eq 'Not restricted' -and $s.Enabled) { '1' } else { '0' }), `
                 $(if ($s.LastLogon) { ([datetime]$s.LastLogon).ToString('yyyy-MM-dd') } else { 'Never' }), `
-                $(if ($s.Enabled) { 'Enabled' } else { '<span class="mut">Disabled</span>' }))
+                $(if ($s.Enabled) { 'Enabled' } else { '<span class="mut">Disabled</span>' }), `
+                $stdCell, $isGap)
         }
         A '</table>'
     }
 
-    # ---- what to do about it
-    A '<h2>What to do with an unrestricted service account</h2>'
-    A '<div class="area" style="margin-top:8px">'
-    A '<h3 style="font-size:14px">Option 1 &ndash; deny it interactive logon</h3>'
-    A '<div class="hint" style="margin-left:0">Put the service accounts into a security group and add that group to <b>Deny log on locally</b> and <b>Deny log on through Remote Desktop Services</b>, in a GPO linked where those accounts could otherwise sign in.</div>'
-    A '<div class="missing" style="margin-left:0;font-weight:400">Leave <b>Log on as a service</b> and <b>Log on as a batch job</b> in place. Services and scheduled tasks need those rights &ndash; removing them stops the application.</div>'
-    A '<h3 style="font-size:14px">Option 2 &ndash; convert it to a group Managed Service Account (gMSA)</h3>'
-    A '<div class="hint" style="margin-left:0">Active Directory owns the password for a gMSA. It generates a 240-character random password, <b>rotates it automatically every 30 days by default</b>, and hands it only to the hosts you authorise. Nobody ever knows the password, it cannot be typed at a logon prompt, and it never has to be rotated by hand &ndash; which also removes the "password never expires" exception that service accounts usually carry.<br><br>The domain needs a KDS root key (created once), and the application has to support gMSA. SQL Server, IIS application pools and scheduled tasks do; many third-party applications do not. Where one does not, document the exception and rotate the password on a defined schedule.</div>'
-    A '</div>'
+    # ---- the standard itself
+    A '<h2>The service account standard</h2>'
+    A '<div class="sub">What every service account in this domain should meet. Service accounts are often required, so the aim is not to remove them but to make each one usable only for its job, on its own servers, with a known owner and a password nobody can guess. Where an application cannot meet a control, record the exception, the compensating control and the owner&#39;s approval in the exception register.</div>'
+    A '<div class="area" style="margin-top:8px"><ol class="stdlist">'
+    foreach ($sc in $script:ServiceAccountStandard) {
+        $tag = ''
+        if ($sc.Scored -and $svcLive.Count -gt 0) {
+            $met = @($svcLive | Where-Object { @($_.Gaps) -notcontains $sc.Id }).Count
+            $tag = ("<span class='badge {0}'>{1} of {2} meet it</span>" -f $(if ($met -eq $svcLive.Count) { 'ok' } else { 'warn' }), $met, $svcLive.Count)
+        }
+        elseif ($sc.Id -eq 'gmsa') {
+            $tag = ("<span class='badge {0}'>{1} managed account(s) in use</span>" -f $(if ($svcMgd.Count -gt 0) { 'ok' } else { 'warn' }), $svcMgd.Count)
+        }
+        elseif ($sc.Scored -or $sc.Id -eq 'group') { }
+        else { $tag = '<span class="badge">Process</span>' }
+        A ("<li><div class='t'>{0}{1}</div><div class='h'>{2}</div></li>" -f (HtmlEnc $sc.Title), $tag, (HtmlEnc $sc.How))
+    }
+    A '</ol></div>'
 }
 A '</section>'
 
@@ -3697,6 +4026,7 @@ else {
                  else { '<span class="badge">Disabled</span>' }
         $nameCell = (HtmlEnc $r.Name)
         if ($r.PwdNever) { $nameCell += ' <span class="badge warn">Password never expires</span>' }
+        if ($r.DenyAllHours) { $nameCell += ' <span class="badge bad" title="Logon hours deny every hour: the domain controller refuses every sign-in by this account, interactive or otherwise">Can never sign in</span>' }
         if ($r.Spns -gt 0) { $nameCell += (' <span class="badge">SPN &times;{0}</span>' -f $r.Spns) }
         A ("<tr class='invrow' data-k='{0}' data-en='{1}' data-priv='{2}' data-never='{3}' data-pne='{4}'><td class='mono'>{5}</td><td>{6}</td><td>{7}</td><td data-s='{8}'>{9}</td>{10}{11}{12}<td class='days' data-s='{13}'>{14}</td>{15}{16}<td class='mono'>{17}</td><td>{18}</td></tr>" -f `
             (HtmlEnc $k), `
@@ -3905,6 +4235,7 @@ if (-not $NoCsv) {
                 @{ n = 'PasswordLastSet';       e = { $(if ($_.PwdLastSet) { ([datetime]$_.PwdLastSet).ToString('yyyy-MM-dd') } else { 'Never' }) } },
                 @{ n = 'PasswordAgeDays';       e = { $_.PwdAgeDays } },
                 @{ n = 'PasswordNeverExpires';  e = { $_.PwdNever } },
+                @{ n = 'LogonHoursDenyAll';     e = { $_.DenyAllHours } },
                 @{ n = 'AccountExpires';        e = { $(if ($_.Expires) { ([datetime]$_.Expires).ToString('yyyy-MM-dd') } else { '' }) } },
                 @{ n = 'Created';               e = { $(if ($_.Created) { ([datetime]$_.Created).ToString('yyyy-MM-dd') } else { '' }) } },
                 @{ n = 'ServicePrincipalNames'; e = { $_.Spns } },
@@ -3917,6 +4248,10 @@ if (-not $NoCsv) {
                 @{ n = 'Type';                  e = { $_.Kind } },
                 @{ n = 'InteractiveLogon';      e = { $_.Status } },
                 @{ n = 'RestrictedBy';          e = { (@($_.RestrictedBy) -join '; ') } },
+                @{ n = 'MeetsStandard';         e = { ('{0} of {1}' -f $_.StdMet, $_.StdTotal) } },
+                @{ n = 'StandardGaps';          e = { (@($_.Standard | Where-Object { -not $_.Pass } | ForEach-Object { '{0} ({1})' -f $_.Short, $_.Note }) -join '; ') } },
+                @{ n = 'LogOnTo';               e = { (@($_.LogonTo) -join ', ') } },
+                @{ n = 'Owner';                 e = { $_.Owner } },
                 @{ n = 'WhyFlagged';            e = { (@($_.Evidence) -join '; ') } },
                 @{ n = 'ServicePrincipalNames'; e = { (@($_.Spns) -join '; ') } },
                 @{ n = 'PrivilegedGroups';      e = { $_.Privileged } },
@@ -4319,6 +4654,7 @@ if (-not $SkipCommitteeReport) {
         <# The value this domain's APPLYING GPOs set for one setting, with the GPO it comes from. #>
         param([string]$Area, [string]$Match)
         if ($Match -eq '^$') { return '' }
+        if (-not $focus.ContainsKey($Area)) { return 'Not configured' }
         $hits = @($focus[$Area] | Where-Object { $_.Applying -and (('{0} | {1}' -f $_.Container, $_.Name) -match $Match) })
         if ($hits.Count -eq 0) { return 'Not configured' }
         return ((@($hits | ForEach-Object { '{0}  ({1})' -f $_.Value, $_.Gpo }) | Select-Object -Unique) -join "`n")
@@ -4336,13 +4672,17 @@ if (-not $SkipCommitteeReport) {
                 Path        = $rs.Path
             }
         }
-        [pscustomobject]@{ Type = 'settings'; Rows = $rows; Wording = $(if ($area -eq 'banner') { $script:BannerText } else { '' }); Columns = @(); Action = '' }
+        [pscustomobject]@{ Type = 'settings'; Rows = $rows; Wording = $(if ($area -eq 'banner') { $script:BannerText } else { '' }); Columns = @(); Action = ''; Standard = ($Key -like 'svc-*') }
     }
 
     function New-ListExhibit {
-        <# Columns: ordered list of property names. Action: the request for every row. #>
-        param([string[]]$Columns, $Rows, [string]$Action)
-        [pscustomobject]@{ Type = 'list'; Columns = $Columns; Rows = @($Rows); Action = $Action; Wording = '' }
+        <#
+          Columns: ordered list of property names. Action: the request for every row.
+          A row may also carry Steps - lines added under that row in the ticket only.
+          -Standard appends the service account standard to the exhibit and ticket.
+        #>
+        param([string[]]$Columns, $Rows, [string]$Action, [switch]$Standard)
+        [pscustomobject]@{ Type = 'list'; Columns = $Columns; Rows = @($Rows); Action = $Action; Wording = ''; Standard = [bool]$Standard }
     }
 
     function Format-ExDate { param($D) if ($D) { ([datetime]$D).ToString('yyyy-MM-dd') } else { 'Never' } }
@@ -4455,13 +4795,41 @@ if (-not $SkipCommitteeReport) {
             }
             Add-Finding $sev ("{0} service account(s) are not restricted from interactive logon" -f $svcUn.Count) `
                 $det $script:ControlMap['service'] 'svc-interactive' `
-                (New-ListExhibit -Columns @('Account', 'Name', 'Why it was flagged', 'Privileged', 'Password age', 'Requested action') -Rows @(
+                (New-ListExhibit -Standard -Columns @('Account', 'Name', 'Why it was flagged', 'Privileged', 'Password age', 'Requested action') -Rows @(
                     $svcUn | ForEach-Object { [pscustomobject]@{ 'Account' = $_.Sam; 'Name' = $_.Name
                         'Why it was flagged' = ((@($_.Evidence)) -join '; ')
                         'Privileged' = $(if ($_.Privileged) { $_.Privileged } else { '-' })
                         'Password age' = $(if ($null -ne $_.PwdAgeDays) { ('{0} days' -f $_.PwdAgeDays) } else { 'Unknown' })
                         'Requested action' = 'Deny log on locally and through RDS, or convert to a gMSA' } }) `
                     -Action 'For each account below, either add it to the group that is denied interactive logon, or convert it to a group Managed Service Account. Do not remove "Log on as a service" or "Log on as a batch job".')
+        }
+        # ---- the rest of the standard. An account with NO interactive logon restriction
+        #      is already its own item above, so that one control is left out for it here.
+        $stdShort = @{}; foreach ($sc in $script:ServiceAccountStandard) { $stdShort[$sc.Id] = $sc.Short }
+        $svcMiss = { param($acct) @($acct.Standard | Where-Object { -not $_.Pass -and -not ($_.Id -eq 'interactive' -and $acct.Status -eq 'Not restricted') }) }
+        $svcGap = @($svcReview.Accounts | Where-Object { $_.Enabled -and @(& $svcMiss $_).Count -gt 0 })
+        if ($svcGap.Count -gt 0) {
+            # gaps an attacker can use directly, without first cracking anything
+            $crit = @($svcGap | Where-Object { $_.Privileged -or @($_.Standard | Where-Object { -not $_.Pass -and $_.Note -match 'Unconstrained|Pre-authentication not required' }).Count -gt 0 })
+            $sev  = $(if ($crit.Count -gt 0) { 'High' } else { 'Medium' })
+            $tally = @{}
+            foreach ($g in $svcGap) { foreach ($m in @(& $svcMiss $g)) { $tally[$m.Id] = 1 + [int]$tally[$m.Id] } }
+            $common = (@($tally.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { '{0} ({1})' -f $stdShort[$_.Key].ToLower(), $_.Value }) -join ', ')
+            $det = ('Measured against the service account standard, these accounts fall short on: {0}. Accounts with no interactive logon restriction at all are reported as a separate item.' -f $common)
+            if ($crit.Count -gt 0) {
+                $det += (' {0} of them have a gap that can be used directly - privileged group membership, unconstrained delegation or no Kerberos pre-authentication: {1}.' -f $crit.Count, ((($crit | ForEach-Object { $_.Sam }) -join ', ')))
+            }
+            Add-Finding $sev ("{0} service account(s) do not meet the service account standard" -f $svcGap.Count) `
+                $det $script:ControlMap['service'] 'svc-standard' `
+                (New-ListExhibit -Standard -Columns @('Account', 'Name', 'Meets', 'Gaps', 'Requested action') -Rows @(
+                    $svcGap | ForEach-Object {
+                        $miss = @(& $svcMiss $_)
+                        [pscustomobject]@{ 'Account' = $_.Sam; 'Name' = $_.Name
+                            'Meets' = ('{0} of {1}' -f $_.StdMet, $_.StdTotal)
+                            'Gaps' = (@($miss | ForEach-Object { $_.Short }) -join ', ')
+                            'Requested action' = (@($miss | ForEach-Object { $script:SvcStandardFix[$_.Id] }) -join '; ')
+                            'Steps' = @($miss | ForEach-Object { '{0}  (now: {1})' -f $script:SvcStandardFix[$_.Id], $_.Note }) } }) `
+                    -Action 'Bring each account below up to the service account standard by making the changes listed under it. Where the application cannot meet a control, record the exception, the compensating control and the owner''s approval in the exception register.')
         }
         if (-not $svcReview.AnyDenyPolicy) {
             Add-Finding 'Medium' 'No Group Policy denies interactive logon to service or administrative accounts' `
@@ -4577,6 +4945,8 @@ a{color:var(--accent)}
 .ex-miss{color:var(--hi);font-weight:600}
 .ex-rec{font-weight:600}
 .ex-path{font-size:11px;color:var(--mut)}
+.ex-std{margin:2px 12px 6px 32px;padding:0;font-size:11.5px;line-height:1.55;columns:2;column-gap:28px}
+.ex-std li{break-inside:avoid;page-break-inside:avoid}
 .ex-wording{border:1px solid var(--line);border-radius:3px;padding:10px 12px;font-size:12px;line-height:1.5;background:#fff}
 .ex-ticket{position:relative;border:1px dashed #9aa4af;border-radius:3px;background:#fbfcfd}
 .ex-tlbl{break-after:avoid;page-break-after:avoid}
@@ -4662,7 +5032,10 @@ a{color:var(--accent)}
             $cleanup.Disabled.Count, $cleanup.StaleUsers.Count, $StaleUserDays, $cleanup.StaleComputers.Count, $StaleComputerDays)
     }
     if ($null -ne $logonScan) {
-        C ("<li>{0} user account(s) carry a logon-hour, workstation or account-expiry restriction.</li>" -f @($logonScan.Rows).Count)
+        $lrNeverC = @($logonScan.Rows | Where-Object { $_.NeverAllowed }).Count
+        C ("<li>{0} user account(s) carry a logon-hour, workstation or account-expiry restriction{1}.</li>" -f `
+            @($logonScan.Rows).Count, `
+            $(if ($lrNeverC -gt 0) { (' &ndash; {0} of them can never sign in because every logon hour is denied' -f $lrNeverC) } else { '' }))
     }
     if ($hi -eq 0 -and $med -eq 0) { C '<li>No high or medium findings were identified in this review.</li>' }
     else { C ("<li><b>{0} item(s) require management attention</b>, detailed under Open Items below.</li>" -f ($hi + $med)) }
@@ -4970,11 +5343,24 @@ a{color:var(--accent)}
                     if ($r.PSObject.Properties['Privileged groups'] -and $r.'Privileged groups') { $extra = ' - ' + $r.'Privileged groups' }
                     elseif ($r.PSObject.Properties['Group'] -and $r.Group) { $extra = ' - ' + $r.Group }
                     $lines += ('- {0}{1}{2}' -f $r.$idCol, $nm, $extra)
+                    if ($r.PSObject.Properties['Steps']) { foreach ($st in @($r.Steps)) { $lines += ('    * {0}' -f $st) } }
                     $row = [ordered]@{ OpenItem = "OI-$num"; Severity = $f.Sev; Finding = $f.Title; Item = [string]$r.$idCol
                         Current = ''; Recommended = [string]$r.'Requested action'; Location = '' }
                     $exCsv += [pscustomobject]$row
                 }
                 $intro = ('please action the following {0} item(s):' -f $rows.Count)
+            }
+
+            # ---- service account items carry the standard, in the exhibit and the ticket
+            if ($x.PSObject.Properties['Standard'] -and $x.Standard) {
+                C '<div class="oi-lbl" style="margin:12px 12px 2px">Service account standard &ndash; apply with this change</div>'
+                C '<ol class="ex-std">'
+                foreach ($sc in $script:ServiceAccountStandard) { C ("<li>{0}</li>" -f (HtmlEnc $sc.Title)) }
+                C '</ol>'
+                $lines += ''
+                $lines += 'Service account standard - apply it to the accounts above, and to every new service account:'
+                $k = 0
+                foreach ($sc in $script:ServiceAccountStandard) { $k++; $lines += ('{0,2}. {1}. {2}' -f $k, $sc.Title, $sc.How) }
             }
 
             # ---- the change request, ready to paste into a ticket

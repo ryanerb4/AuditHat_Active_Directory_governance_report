@@ -15,7 +15,7 @@ Active Directory domain.
 | **What it does** | Read-only audit of every GPO, every user, privileged groups, service accounts and logon restrictions |
 | **What you get** | Two self-contained HTML reports + CSV exports you can hand to an auditor |
 | **Change tracking** | Differential tables over a rolling window (default 30 days), not "since last run" |
-| **Version** | **3.15.0** — script last updated 2026-10-15. See [Version history](#version-history). |
+| **Version** | **3.17.0** — script last updated 2026-11-04. See [Version history](#version-history). |
 | **License** | Apache 2.0 |
 
 ---
@@ -192,10 +192,15 @@ with Task Scheduler and the committee packet writes itself.
   including accounts inherited through nested groups, with disabled accounts, non-expiring passwords
   and stale logons flagged. This is the **administrator change report** examiners ask for.
 - **Service account review** — which accounts look like service accounts (SPN, naming convention,
-  non-expiring password, description), whether any GPO denies them interactive logon, and gMSA/sMSA
-  tagging with guidance on converting to a managed service account.
+  non-expiring password, description), whether any GPO denies them interactive logon, and a score for
+  each account against a written **service account standard**: interactive logon denied, *Log On To*
+  limited to named hosts, a named owner, password rotation, a long-password PSO, no privileged groups,
+  hardened Kerberos and restricted delegation. gMSA/sMSA accounts meet the standard by design.
 - **All users** — the complete user account inventory auditors request, filterable and exportable.
-- **User logon restrictions** — logonHours as a 7×24 grid, logonWorkstations, account expiry.
+- **User logon restrictions** — logonHours as a 7×24 grid, logonWorkstations, account expiry. Accounts
+  whose schedule denies every hour are tagged *Can never sign in* here, in the service account review
+  and in the user inventory; a saved schedule that allows every hour is listed as informational, not
+  as a restriction.
 - **Cleanup** — disabled accounts still holding group membership, stale users, stale computers.
 - **Full GPO inventory** — every setting, every link, scope and security filtering, plus the native
   GPMC report per GPO.
@@ -320,10 +325,62 @@ banner when it runs, and shown in the footer of every report it produces.
 
 | Version | Date | What changed |
 |---|---|---|
-| **3.15.0** | 2026-10-15 | **Current release.** Service account review, complete user inventory, CSV export and print on every view. Details below. |
+| **3.17.0** | 2026-11-04 | **Current release.** A written service account standard: every service account is scored against it, the Service accounts view shows the scorecard and the standard, and the committee review gains an open item and change request per account that falls short. Details below. |
+| 3.16.0 | 2026-11-04 | Accounts whose logon hours deny every hour are tagged *Can never sign in* across the logon, service-account and inventory views. Saved schedules that allow every hour are listed as informational instead of being silently skipped. |
+| 3.15.0 | 2026-10-15 | Service account review, complete user inventory, CSV export and print on every view. |
 | 3.10.0 | 2026-09-29 | Branding block so MSPs can put their own name, logo and colors on the reports. Open items in the committee report gained recommendations, management response boxes and exhibits with copy-to-ticket change requests. The password-filter DLL check was removed. |
 | 3.6.0 | 2026-09-20 | Change tracking rewritten as five differential tables over a fixed `-DriftDays` window instead of "since last run". Added `-SkipUserDrift` and `Drift-Changes.csv`. |
 | 3.3.0 | 2026-09-18 | First public release: focus areas A–F, privileged groups, logon restrictions, GPO inventory, cleanup views and the committee report. |
+
+### New in 3.17.0
+
+Service accounts are usually required, so the report no longer stops at "is it restricted from
+interactive logon". It measures each one against a standard for how a required service account
+should be held, and the committee packet asks for exactly the changes each account needs.
+
+- **The standard.** Eleven controls, defined once in `$script:ServiceAccountStandard` near the top
+  of the script and editable there:
+  1. Use a gMSA wherever the application supports it.
+  2. Keep service accounts in one OU and one security group (`$script:SvcGroupName`).
+  3. Deny interactive and Remote Desktop logon to that group. Leave *Log on as a service* and
+     *Log on as a batch job* alone.
+  4. Limit each account to its servers with *Log On To*. Logon hours are deliberately **not** used:
+     they block the service itself as well as interactive sign-in.
+  5. Record a named owner in the *Manager* field.
+  6. Change the password at least every `$script:SvcPasswordMaxAgeDays` days (default 365).
+  7. Apply a fine-grained password policy of `$script:SvcMinPasswordLength` or more characters
+     (default 25).
+  8. Keep service accounts out of privileged groups.
+  9. Harden Kerberos: pre-authentication required, AES only for accounts with an SPN.
+  10. Restrict delegation: sensitive and cannot be delegated, or constrained only.
+  11. Monitor interactive sign-ins and review the list quarterly.
+- **Scoring.** Controls 3 to 10 are checked for every account. The view gains a stat tile, a
+  control-by-control scorecard, a *Standard* column with one square per control and the gaps spelled
+  out, an *Only accounts below the standard* filter, and the full standard at the foot of the page.
+  `ServiceAccounts.csv` gains `MeetsStandard`, `StandardGaps`, `LogOnTo` and `Owner`.
+- **Committee review.** A new open item, *service account(s) do not meet the service account
+  standard*, lists each account with its gaps and the fix for each. Its change request carries the
+  per-account steps and the current value they replace. It is High when an account is privileged,
+  trusted for unconstrained delegation or does not require Kerberos pre-authentication, and Medium
+  otherwise. Every service-account change request, including the existing interactive-logon items,
+  now ends with the full standard so it can be applied in the same change. The *no GPO denies
+  interactive logon* item gains a settings exhibit naming the two user rights to set.
+- **New attributes read** (read-only, both the ActiveDirectory module and LDAP paths):
+  `manager`, `userAccountControl`, `msDS-SupportedEncryptionTypes` and `msDS-AllowedToDelegateTo`.
+
+### New in 3.16.0
+
+- **Can never sign in.** An account whose logonHours denies all 168 hours cannot authenticate to the
+  domain at any time, by any logon type, so it is in effect disabled while still showing as enabled.
+  These accounts were already badged in *User logon restrictions*; they are now also tagged in
+  *All users* (and as `LogonHoursDenyAll` in `AllUsers.csv`), counted in the committee summary, and
+  treated as **Restricted** in the *Service accounts* review, since the deny-all schedule blocks
+  interactive logon just as a GPO deny right would.
+- **Schedule set, all hours allowed.** Active Directory stores a 168-hour schedule when the Logon
+  Hours dialog is saved unchanged or a restriction is later cleared. Other tools list every account
+  with a populated logonHours attribute and so show these as restricted. The report still does not
+  count them as restrictions, but it now lists them in an informational block with their own stat
+  tile, so the numbers can be reconciled against those tools.
 
 ### New in 3.15.0
 
