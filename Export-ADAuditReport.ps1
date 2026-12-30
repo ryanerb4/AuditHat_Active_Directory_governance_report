@@ -3343,6 +3343,52 @@ function Get-FwSupplementary {
     return $out
 }
 
+function Get-FwStackHtml {
+    <# Alignment by framework: one 100% stacked bar per framework (met / partly met / not met / not assessed). #>
+    param($Defs, [hashtable]$Data)
+    $segs = @(
+        @{ Key = 'Met'; Cls = 'met' }, @{ Key = 'Partly met'; Cls = 'part' },
+        @{ Key = 'Not met'; Cls = 'not' }, @{ Key = 'Not assessed'; Cls = 'na' }
+    )
+    $o = New-Object System.Text.StringBuilder
+    [void]$o.Append("<div class='fwc' role='img' aria-label='Alignment by framework'>")
+    [void]$o.Append("<div class='fwc-legend'><span><i class='met'></i>Met</span><span><i class='part'></i>Partly met</span><span><i class='not'></i>Not met</span><span><i class='na'></i>Not assessed</span></div>")
+    foreach ($fd in $Defs) {
+        $rows = @($Data[$fd.Key]); $n = $rows.Count
+        $met = @($rows | Where-Object { $_.Result -eq 'Met' }).Count
+        [void]$o.Append(("<div class='fwc-row'><div class='fwc-lbl'>{0}</div><div class='fwc-stack'>" -f (HtmlEnc $fd.Title)))
+        if ($n -eq 0) { [void]$o.Append("<span class='na' style='flex:1'></span>") }
+        foreach ($sg in $segs) {
+            $c = @($rows | Where-Object { $_.Result -eq $sg.Key }).Count
+            if ($c -eq 0) { continue }
+            $pct = 100.0 * $c / $n
+            $tip = ('{0}: {1} of {2} {3} {4}' -f $fd.Title, $c, $n, $fd.Unit, $sg.Key.ToLower())
+            [void]$o.Append(("<span class='{0}' style='flex:{1} 1 0' title='{2}'>{3}</span>" -f $sg.Cls, $c, (HtmlEnc $tip), $(if ($pct -ge 10) { $c } else { '' })))
+        }
+        [void]$o.Append(("</div><div class='fwc-end'>{0} of {1} met</div></div>" -f $met, $n))
+    }
+    [void]$o.Append('</div>')
+    return $o.ToString()
+}
+
+function Get-FwBarsHtml {
+    <# Score by reference: one horizontal bar per framework reference, 0-100, coloured by its result. #>
+    param($Rows, [string]$Label)
+    $cls = @{ 'Met' = 'met'; 'Partly met' = 'part'; 'Not met' = 'not'; 'Not assessed' = 'na' }
+    $o = New-Object System.Text.StringBuilder
+    [void]$o.Append(("<div class='fwc fwc-bars' role='img' aria-label='Score by {0}'>" -f (HtmlEnc $Label)))
+    foreach ($row in @($Rows)) {
+        $sc = $row.Score.Score
+        $tip = ('{0} {1} - {2}{3} ({4} of {5} checks pass)' -f $row.Reference, $row.Name, $row.Result, $(if ($null -ne $sc) { ", $sc%" } else { '' }), $row.Score.Passed, $row.Score.Scored)
+        $w = if ($null -ne $sc) { [math]::Max([int]$sc, 1) } else { 0 }
+        [void]$o.Append(("<div class='fwc-row' title='{0}'><div class='fwc-lbl mono'>{1}</div><div class='fwc-track'><b class='{2}' style='width:{3}%'></b></div><div class='fwc-val'>{4}</div></div>" -f `
+            (HtmlEnc $tip), (HtmlEnc $row.Reference), $cls[$row.Result], $w, $(if ($null -ne $sc) { "$sc%" } else { '&ndash;' })))
+    }
+    [void]$o.Append("<div class='fwc-row fwc-axis'><div></div><div class='fwc-ticks'><span>0</span><span>25</span><span>50</span><span>75</span><span>100%</span></div><div></div></div>")
+    [void]$o.Append('</div>')
+    return $o.ToString()
+}
+
 function Initialize-BlContext {
     <# The baseline reads over LDAP whichever route the rest of the report used. #>
     $have = Get-Variable -Name 'LdapRoot' -Scope Script -ErrorAction SilentlyContinue
@@ -4163,6 +4209,25 @@ tr.fwgrp td{background:var(--chip);color:var(--mut);font-size:11.5px;font-weight
 .fwchk{font-size:12px;margin:1px 0}
 .fwchk .Pass{color:var(--ok);font-weight:700} .fwchk .Fail{color:var(--bad);font-weight:700} .fwchk .Warn{color:var(--warn);font-weight:700}
 .fwchk .Info,.fwchk .NotChecked{color:var(--mut);font-weight:700}
+/* ---- framework alignment charts ---- */
+.fwc{--c-met:#15803d;--c-part:#d4a017;--c-not:#b91c1c;--c-na:#c3c9d1;margin:10px 0 16px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.fwc-legend{display:flex;flex-wrap:wrap;gap:16px;font-size:12px;color:var(--mut);margin:0 0 8px}
+.fwc-legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.fwc .met{background:var(--c-met)} .fwc .part{background:var(--c-part)} .fwc .not{background:var(--c-not)} .fwc .na{background:var(--c-na)}
+.fwc-row{display:grid;grid-template-columns:210px 1fr 90px;gap:12px;align-items:center;margin:7px 0;font-size:12.5px}
+.fwc-lbl{color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fwc-stack{display:flex;gap:2px;height:22px}
+.fwc-stack span{display:flex;align-items:center;justify-content:center;min-width:3px;font-size:11.5px;font-weight:700;color:#fff;cursor:default}
+.fwc-stack span.part,.fwc-stack span.na{color:#1b1f24}
+.fwc-stack span:first-child{border-radius:4px 0 0 4px} .fwc-stack span:last-child{border-radius:0 4px 4px 0} .fwc-stack span:only-child{border-radius:4px}
+.fwc-end,.fwc-val{color:var(--mut);font-size:12px}
+.fwc-bars .fwc-row{grid-template-columns:96px 1fr 46px;margin:5px 0}
+.fwc-val{color:var(--ink);font-variant-numeric:tabular-nums}
+.fwc-track{height:10px;background:linear-gradient(to right,var(--line) 1px,transparent 1px) 0 0/25% 100% repeat-x;border-right:1px solid var(--line)}
+.fwc-track b{display:block;height:100%;border-radius:0 4px 4px 0}
+.fwc-axis{margin-top:2px}
+.fwc-ticks{display:flex;justify-content:space-between;font-size:10.5px;color:var(--mut)}
+@media (prefers-color-scheme:dark){.fwc{--c-met:#2f9e5b;--c-part:#c99412;--c-not:#e5484d;--c-na:#4a525c}}
 '@
 
 $js = @'
@@ -5262,6 +5327,10 @@ else {
     }
     A '</div>'
 
+    A '<h2>Alignment by framework</h2>'
+    A '<div class="sub">Each bar is one framework, split by how many of its references this report found met, partly met or not met. Hover a segment for the count.</div>'
+    A (Get-FwStackHtml -Defs $fwDefs -Data $fwData)
+
     # ---- CSF functions: what a directory scan can and cannot evidence
     A '<h2>NIST CSF 2.0 functions &ndash; what this report covers</h2>'
     A '<div class="sub">A directory review evidences the Protect function in depth and parts of Identify and Detect. Govern, Respond and Recover are evidenced by documents and testing, so they are shown here as outside the scope of this report rather than left blank.</div>'
@@ -5299,6 +5368,10 @@ else {
         $met = @($rows | Where-Object { $_.Result -eq 'Met' }).Count
         A ("<details class='fw' open><summary><b>{0}</b> <span class='mut'>&ndash; {1} {2} assessed, {3} met</span></summary>" -f (HtmlEnc $fd.Title), $rows.Count, $fd.Unit, $met)
         A ("<div class='sub' style='margin:6px 0 8px'>{0}</div>" -f (HtmlEnc $fd.Note))
+        if ($rows.Count -gt 0) {
+            A ("<div class='sub' style='margin:10px 0 0'><b>Score by {0}</b> &ndash; the weighted baseline score of the checks mapped to each {1}. Hover a bar for the detail; the table below lists the checks.</div>" -f $fd.Ref.ToLower(), $fd.Ref.ToLower())
+            A (Get-FwBarsHtml -Rows $rows -Label $fd.Ref)
+        }
         A ("<table class='grid'><thead><tr><th style='width:13%'>{0}</th><th style='width:30%'>Requirement</th><th style='width:13%'>Result</th><th>Baseline checks</th></tr></thead><tbody>" -f $fd.Ref)
         $lastGroup = $null
         foreach ($row in $rows) {
@@ -6626,6 +6699,24 @@ a{color:var(--accent)}
 .bar{height:7px;background:var(--chip);border-radius:3px;overflow:hidden;margin-top:4px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
 .bar i{display:block;height:100%;-webkit-print-color-adjust:exact;print-color-adjust:exact}
 ul.risk{margin:6px 0 0;padding-left:20px} ul.risk li{margin:7px 0}
+/* ---- framework alignment charts ---- */
+.fwc{--c-met:#15803d;--c-part:#d4a017;--c-not:#b91c1c;--c-na:#c3c9d1;margin:10px 0 16px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.fwc-legend{display:flex;flex-wrap:wrap;gap:16px;font-size:12px;color:var(--mut);margin:0 0 8px}
+.fwc-legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.fwc .met{background:var(--c-met)} .fwc .part{background:var(--c-part)} .fwc .not{background:var(--c-not)} .fwc .na{background:var(--c-na)}
+.fwc-row{display:grid;grid-template-columns:210px 1fr 90px;gap:12px;align-items:center;margin:7px 0;font-size:12.5px}
+.fwc-lbl{color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fwc-stack{display:flex;gap:2px;height:22px}
+.fwc-stack span{display:flex;align-items:center;justify-content:center;min-width:3px;font-size:11.5px;font-weight:700;color:#fff;cursor:default}
+.fwc-stack span.part,.fwc-stack span.na{color:#1b1f24}
+.fwc-stack span:first-child{border-radius:4px 0 0 4px} .fwc-stack span:last-child{border-radius:0 4px 4px 0} .fwc-stack span:only-child{border-radius:4px}
+.fwc-end,.fwc-val{color:var(--mut);font-size:12px}
+.fwc-bars .fwc-row{grid-template-columns:96px 1fr 46px;margin:5px 0}
+.fwc-val{color:var(--ink);font-variant-numeric:tabular-nums}
+.fwc-track{height:10px;background:linear-gradient(to right,var(--line) 1px,transparent 1px) 0 0/25% 100% repeat-x;border-right:1px solid var(--line)}
+.fwc-track b{display:block;height:100%;border-radius:0 4px 4px 0}
+.fwc-axis{margin-top:2px}
+.fwc-ticks{display:flex;justify-content:space-between;font-size:10.5px;color:var(--mut)}
 @media print{
   body{font-size:11pt}
   .page{max-width:none;padding:0}
@@ -6725,6 +6816,14 @@ ul.risk{margin:6px 0 0;padding-left:20px} ul.risk li{margin:7px 0}
         C ("<tr><td><b>Overall</b></td><td>All {0} checks</td><td></td><td><b style='color:{2}'>{1}%</b><div class='bar'><i style='width:{1}%;background:{2}'></i></div></td></tr>" -f `
             @($baseline.Results).Count, $(if ($null -ne $baseline.Score.Score) { $baseline.Score.Score } else { 0 }), (Get-BlScoreColor $baseline.Score.Score -Committee))
         C '</table>'
+
+        if ((Get-Variable -Name 'fwData' -ErrorAction SilentlyContinue) -and $fwData.Count -gt 0) {
+            C '<h3>Framework alignment</h3>'
+            C '<div class="sub">How many references in each framework the directory meets, partly meets or does not meet, based on the baseline checks mapped to them. The detailed report&rsquo;s Framework analysis view lists every reference and the checks behind it.</div>'
+            C (Get-FwStackHtml -Defs $fwDefs -Data $fwData)
+            C '<div class="sub" style="margin-top:4px"><b>NIST CSF 2.0 / CRI Profile</b> &ndash; score by subcategory</div>'
+            C (Get-FwBarsHtml -Rows $fwData['csf'] -Label 'subcategory')
+        }
 
         $topRisk = @($baseline.Results | Where-Object { $_.Status -eq 'Fail' } |
                      Sort-Object @{ e = { @{ 'High' = 0; 'Medium' = 1; 'Low' = 2 }[$_.Sev] } }, Id | Select-Object -First 5)

@@ -400,6 +400,9 @@ banner when it runs, and shown in the footer of every report it produces.
 - **Framework analysis.** A new view in the detailed review: the baseline results by NIST CSF 2.0 /
   CRI subcategory, NIST SP 800-53 control, FFIEC section and CIS Controls v8 safeguard, each marked
   met, partly met or not met, plus a CSF function overview of what the report does and does not cover.
+  **Alignment graphs** show each framework split into met, partly met and not met, and a score bar for
+  every reference; the committee review carries the framework alignment chart and the CSF / CRI
+  subcategory scores.
 - **New CSVs:** `Baseline.csv`, every check with its result, items and references, and
   `FrameworkAnalysis.csv`, every framework reference with its result and checks.
 - **Fix:** in LDAP fallback mode (ADWS unreachable) the cleanup views failed with "Get-LdapVals is not
