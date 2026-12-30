@@ -140,10 +140,10 @@ That is it. No parameters are required — it discovers the domain it is joined 
 
 ### 7. Open the reports
 
-Everything lands in a timestamped folder under `C:\GPOReports\`:
+Everything lands in a timestamped folder under `C:\AuditHatReports\`:
 
 ```
-C:\GPOReports\AD-Report-corp.yourbank.local-20261024\
+C:\AuditHatReports\AD-Report-corp.yourbank.local-20261024\
     AD-Report-corp.yourbank.local-20261024.html        <- detailed review (open this first)
     AD-Committee-Review-corp.yourbank.local-20261024.html  <- the committee packet
     PerGPO\<gpo name>.html                             <- native GPMC report for each GPO
@@ -167,7 +167,7 @@ The first run writes a baseline. Every run after that compares against the state
 with what changed and what stayed the same.
 
 ```powershell
-.\Export-ADAuditReport.ps1 -OutputPath C:\GPOReports -ShowWhenDone
+.\Export-ADAuditReport.ps1 -OutputPath C:\AuditHatReports -ShowWhenDone
 ```
 
 Point every run at the same `-OutputPath` so it can find the earlier snapshots. Schedule it monthly
@@ -300,7 +300,7 @@ All optional.
 |---|---|---|
 | `-Domain` | current domain | FQDN of the domain to inventory |
 | `-Server` | PDC emulator | Read from a specific domain controller |
-| `-OutputPath` | `C:\GPOReports` | Root folder; a timestamped subfolder is created inside it |
+| `-OutputPath` | `C:\AuditHatReports` | Root folder; a timestamped subfolder is created inside it. Before 3.18.0 the default was `C:\GPOReports`; snapshots there are still read for the change comparison |
 | `-Name` | all | Wildcard filter on GPO display name, e.g. `-Name '*Baseline*'` |
 | `-DriftDays` | `30` | Size of the change-tracking window, in days |
 | `-StaleUserDays` | `30` | A user with no logon in this many days is listed as stale |
@@ -403,6 +403,8 @@ banner when it runs, and shown in the footer of every report it produces.
   **Alignment graphs** show each framework split into met, partly met and not met, and a score bar for
   every reference; the committee review carries the framework alignment chart and the CSF / CRI
   subcategory scores.
+- **Default output folder is now `C:\AuditHatReports`** (was `C:\GPOReports`). When `-OutputPath`
+  is not given, earlier snapshots in `C:\GPOReports` are still used, so change tracking carries over.
 - **New CSVs:** `Baseline.csv`, every check with its result, items and references, and
   `FrameworkAnalysis.csv`, every framework reference with its result and checks.
 - **Fix:** in LDAP fallback mode (ADWS unreachable) the cleanup views failed with "Get-LdapVals is not

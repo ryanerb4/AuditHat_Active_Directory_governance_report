@@ -65,7 +65,9 @@
     Specific DC to read from. Defaults to whatever the GroupPolicy module picks (PDCe).
 
 .PARAMETER OutputPath
-    Root folder for the report. Defaults to C:\GPOReports. A timestamped subfolder is created.
+    Root folder for the report. Defaults to C:\AuditHatReports. A timestamped subfolder is created.
+    Versions before 3.18.0 defaulted to C:\GPOReports; when -OutputPath is not given, earlier
+    snapshots there are still used for the change comparison.
 
 .PARAMETER Name
     Optional wildcard filter(s) on GPO display name, e.g. -Name 'Server*','*Baseline*'
@@ -152,7 +154,7 @@
 param(
     [string]   $Domain,
     [string]   $Server,
-    [string]   $OutputPath = (Join-Path $env:SystemDrive 'GPOReports'),
+    [string]   $OutputPath = (Join-Path $env:SystemDrive 'AuditHatReports'),
     [string[]] $Name,
     [switch]   $SkipPerGpoHtml,
     [switch]   $SkipPrivilegedGroups,
@@ -2174,6 +2176,14 @@ if (-not $Domain -or $Domain -eq 'WORKGROUP') { throw 'Could not determine a dom
 
 $gpParams = @{ Domain = $Domain }
 if ($Server) { $gpParams['Server'] = $Server }
+
+# Folders searched for an earlier snapshot. Before 3.18.0 the default output folder
+# was C:\GPOReports; keep reading it so a client's history carries over.
+$script:SnapshotRoots = @($OutputPath)
+if (-not $PSBoundParameters.ContainsKey('OutputPath')) {
+    $legacyOut = Join-Path $env:SystemDrive 'GPOReports'
+    if (Test-Path -LiteralPath $legacyOut) { $script:SnapshotRoots += $legacyOut }
+}
 
 # AD-Report-<domain>-YYYYMMDD  - the folder and the HTML share the same name.
 # A second run on the same day gets -HHmm appended so it never overwrites the first.
@@ -6025,7 +6035,7 @@ if (-not $SkipCommitteeReport) {
         $cands   = @()
         $thisDir = (Resolve-Path -LiteralPath $reportDir).Path
 
-        foreach ($d in @(Get-ChildItem -Path $OutputPath -Directory -Filter 'AD-Report-*' -ErrorAction SilentlyContinue)) {
+        foreach ($d in @(foreach ($sr in $script:SnapshotRoots) { Get-ChildItem -Path $sr -Directory -Filter 'AD-Report-*' -ErrorAction SilentlyContinue })) {
             if ($d.FullName -eq $thisDir) { continue }
             $f = Join-Path $d.FullName 'ad-snapshot.json'
             if (-not (Test-Path -LiteralPath $f)) { continue }
