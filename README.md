@@ -15,7 +15,7 @@ Active Directory domain.
 | **What it does** | Read-only audit of every GPO, every user, privileged groups, service accounts and logon restrictions |
 | **What you get** | Two self-contained HTML reports + CSV exports you can hand to an auditor |
 | **Change tracking** | Differential tables over a rolling window (default 30 days), not "since last run" |
-| **Version** | **3.18.0** — script last updated 2026-12-30. See [Version history](#version-history). |
+| **Version** | **3.21.0** — script last updated 2026-12-30. See [Version history](#version-history). |
 | **License** | Apache 2.0 |
 
 ---
@@ -314,6 +314,10 @@ All optional.
 | `-SkipCommitteeReport` | off | Detailed review only |
 | `-SkipBaseline` | off | Skip the AD security baseline |
 | `-ScanDomainControllers` | off | Read each DC's effective SMB, LDAP, NTLM and Print Spooler settings (needs Remote Registry and RPC to each DC) |
+| `-CompareSnapshot` | none | Path(s) to another domain's `ad-snapshot.json` (or its folder) for the Domain comparison view, when that domain cannot be read live through a trust |
+| `-SkipDomainStructure` | off | Skip the forest, trust and cross-domain sections |
+| `-ProbeSubnets` | off | Also look for domain controllers of unconnected domains by testing TCP 389 across this machine's local /24 subnet(s). Read-only, but it is a port sweep and may raise an IDS or SOC alert |
+| `-NoCsv` | off | Skip the flat CSV exports |
 | `-NoCsv` | off | Skip the CSV exports |
 | `-ShowWhenDone` | off | Open the report in your browser when it finishes |
 
@@ -370,13 +374,33 @@ banner when it runs, and shown in the footer of every report it produces.
 
 | Version | Date | What changed |
 |---|---|---|
-| **3.18.0** | 2026-12-30 | **Current release.** AD security baseline: 41 hardening checks anchored on NIST CSF 2.0 and the CRI Profile, scored by area, with open items and change tracking, and a framework analysis view. MFA attestation, and the password-expiry standard of 365 days or longer. Details below. |
+| **3.21.0** | 2026-12-30 | **Current release.** Combines the two lines of development: the security baseline, framework analysis and alignment graphs (3.18.0, below) with mass storage, domain structure, domain comparison, Entra ID and Intune, and the computer inventory (3.18.0–3.20.1 on GitHub). Details below. |
+| 3.18.0 | 2026-12-30 | AD security baseline: 41 hardening checks anchored on NIST CSF 2.0 and the CRI Profile, scored by area, with open items and change tracking, and a framework analysis view. MFA attestation, and the password-expiry standard of 365 days or longer. Details below. |
 | 3.17.0 | 2026-11-04 | A written service account standard: every service account is scored against it, the Service accounts view shows the scorecard and the standard, and the committee review gains an open item and change request per account that falls short. Details below. |
 | 3.16.0 | 2026-11-04 | Accounts whose logon hours deny every hour are tagged *Can never sign in* across the logon, service-account and inventory views. Saved schedules that allow every hour are listed as informational instead of being silently skipped. |
 | 3.15.0 | 2026-10-15 | Service account review, complete user inventory, CSV export and print on every view. |
 | 3.10.0 | 2026-09-29 | Branding block so MSPs can put their own name, logo and colors on the reports. Open items in the committee report gained recommendations, management response boxes and exhibits with copy-to-ticket change requests. The password-filter DLL check was removed. |
 | 3.6.0 | 2026-09-20 | Change tracking rewritten as five differential tables over a fixed `-DriftDays` window instead of "since last run". Added `-SkipUserDrift` and `Drift-Changes.csv`. |
 | 3.3.0 | 2026-09-18 | First public release: focus areas A–F, privileged groups, logon restrictions, GPO inventory, cleanup views and the committee report. |
+
+### New in 3.21.0
+
+This release merges two versions developed in parallel. Everything in both is kept.
+
+- **Mass storage** view: who removable storage is denied to, and the exceptions, resolved down to
+  every user and every computer. `MassStorage.csv` and `MassStorage-Affected.csv`.
+- **Domain structure:** *Forest & trusts* (where this domain sits in its forest, every trust and its
+  direction, accounts from other domains holding privilege here, and evidence of unconnected
+  domains), *Domain comparison* (this domain against a connected one, live through a trust or from
+  its snapshot via `-CompareSnapshot`), and *Entra ID & Intune* (directory sync, hybrid join, seamless
+  SSO and the Intune auto-enrollment GPO, as far as Active Directory records them). The committee
+  review gains a Domain structure and scope section, and control area J. The security baseline is
+  now control area K.
+- **All computers** inventory view and `AllComputers.csv`. Also `EntraIntune.csv`, `Trusts.csv`,
+  `CrossDomain-Accounts.csv`, `CrossDomain-Computers.csv` and `OtherDomain-Indicators.csv`.
+- **Logon restrictions** lists every user account, with a *No time restriction* tile, and still lists
+  separately the accounts whose saved schedule allows every hour.
+- New parameters: `-CompareSnapshot`, `-SkipDomainStructure`, `-ProbeSubnets`, `-NoCsv`.
 
 ### New in 3.18.0
 
