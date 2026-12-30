@@ -15,7 +15,7 @@ Active Directory domain.
 | **What it does** | Read-only audit of every GPO, every user, privileged groups, service accounts and logon restrictions |
 | **What you get** | Two self-contained HTML reports + CSV exports you can hand to an auditor |
 | **Change tracking** | Differential tables over a rolling window (default 30 days), not "since last run" |
-| **Version** | **3.17.0** — script last updated 2026-11-04. See [Version history](#version-history). |
+| **Version** | **3.18.0** — script last updated 2026-12-30. See [Version history](#version-history). |
 | **License** | Apache 2.0 |
 
 ---
@@ -150,6 +150,7 @@ C:\GPOReports\AD-Report-corp.yourbank.local-20261024\
     GPO-Settings.csv  GPO-Scope.csv                    <- every setting, every link
     AllUsers.csv                                       <- the full user inventory
     PrivilegedGroups.csv  ServiceAccounts.csv
+    Baseline.csv                                       <- every security baseline check and result
     LogonRestrictions.csv  Cleanup-*.csv
     Drift-Changes.csv                                  <- every change in the window
     ad-snapshot.json                                   <- state for the next run's comparison
@@ -174,6 +175,35 @@ with Task Scheduler and the committee packet writes itself.
 ---
 
 ## What the reports cover
+
+### AD security baseline
+
+41 Active Directory hardening checks anchored on **NIST CSF 2.0** and the **CRI Profile**. Each check's
+expected value comes from **NIST SP 800-53 Rev 5** and **NIST SP 800-63B**, and each carries its FFIEC and
+CIS Controls v8 reference. The checks are grouped into seven areas, each scored:
+
+| Area | Examples |
+|---|---|
+| Authentication and passwords | Password length and age, lockout, reversible encryption, MFA (management-attested), admin PSO |
+| Account hygiene | Blank-password flag, Kerberos pre-authentication (AS-REP roasting), DES, krbtgt password age, Guest |
+| Privileged access | Kerberoastable admins, Protected Users, Schema Admins, operator groups, unconstrained delegation, DCSync rights, AdminSDHolder, GPO editors |
+| Directory configuration | Functional level, MachineAccountQuota, Pre-Windows 2000 access, Recycle Bin, tombstone lifetime, trust SID filtering, LAPS coverage |
+| Domain controller hardening | SMB signing, LDAP signing and channel binding, NTLM level, LM hashes, Print Spooler, DC operating systems |
+| Platform support | Computers on Windows versions past end of support |
+| Resilience and monitoring | Age of the last AD backup, audit policy |
+
+The **detailed review** lists every check with what was found, what is expected, the affected accounts
+and the references. The **committee review** shows a score per area, the top risks in plain English, and
+an open item with a change request for every check that fails or needs attention. Changes in any check's
+result appear in the change-tracking section.
+
+Passwords follow current NIST guidance: a maximum password age of **365 days or longer, up to never
+expires**, meets the standard; never-expiring passwords need MFA. MFA usually lives outside Active
+Directory (Duo, Entra ID), so record management's attestation in `$script:MfaAttestation` near the top
+of the script; the reports label it *management-attested*. Thresholds are set in the same block.
+
+Domain controller settings are read from Group Policy by default. Add `-ScanDomainControllers` to read
+the value each domain controller is actually using (remote registry and service status, read-only).
 
 ### Auditor focus areas (A–F)
 
@@ -269,6 +299,8 @@ All optional.
 | `-SkipCleanup` | off | Skip disabled/stale account views |
 | `-SkipUserDrift` | off | Skip per-account differential tables (smaller snapshot file) |
 | `-SkipCommitteeReport` | off | Detailed review only |
+| `-SkipBaseline` | off | Skip the AD security baseline |
+| `-ScanDomainControllers` | off | Read each DC's effective SMB, LDAP, NTLM and Print Spooler settings (needs Remote Registry and RPC to each DC) |
 | `-NoCsv` | off | Skip the CSV exports |
 | `-ShowWhenDone` | off | Open the report in your browser when it finishes |
 
@@ -325,12 +357,36 @@ banner when it runs, and shown in the footer of every report it produces.
 
 | Version | Date | What changed |
 |---|---|---|
-| **3.17.0** | 2026-11-04 | **Current release.** A written service account standard: every service account is scored against it, the Service accounts view shows the scorecard and the standard, and the committee review gains an open item and change request per account that falls short. Details below. |
+| **3.18.0** | 2026-12-30 | **Current release.** AD security baseline: 41 hardening checks anchored on NIST CSF 2.0 and the CRI Profile, scored by area, with open items and change tracking. MFA attestation, and the password-expiry standard of 365 days or longer. Details below. |
+| 3.17.0 | 2026-11-04 | A written service account standard: every service account is scored against it, the Service accounts view shows the scorecard and the standard, and the committee review gains an open item and change request per account that falls short. Details below. |
 | 3.16.0 | 2026-11-04 | Accounts whose logon hours deny every hour are tagged *Can never sign in* across the logon, service-account and inventory views. Saved schedules that allow every hour are listed as informational instead of being silently skipped. |
 | 3.15.0 | 2026-10-15 | Service account review, complete user inventory, CSV export and print on every view. |
 | 3.10.0 | 2026-09-29 | Branding block so MSPs can put their own name, logo and colors on the reports. Open items in the committee report gained recommendations, management response boxes and exhibits with copy-to-ticket change requests. The password-filter DLL check was removed. |
 | 3.6.0 | 2026-09-20 | Change tracking rewritten as five differential tables over a fixed `-DriftDays` window instead of "since last run". Added `-SkipUserDrift` and `Drift-Changes.csv`. |
 | 3.3.0 | 2026-09-18 | First public release: focus areas A–F, privileged groups, logon restrictions, GPO inventory, cleanup views and the committee report. |
+
+### New in 3.18.0
+
+- **AD security baseline.** A new *Security baseline* view in the detailed review and a new section in
+  the committee review: 41 checks in seven areas, each mapped to NIST CSF 2.0, the CRI Profile, NIST
+  SP 800-53 Rev 5, FFIEC and CIS Controls v8. The score weights High checks 3, Medium 2 and Low 1; a
+  check that needs attention counts half. Checks that cannot be evaluated say *not checked*, never
+  *pass*.
+- **Open items.** Every check that fails becomes an open item at its own severity; one that needs
+  attention drops a level. Where the report already raises an item for the same condition (lockout
+  disabled, stale accounts, audit policy), the check does not raise a second one.
+- **Change tracking.** The snapshot records each check's result. A sixth differential table lists the
+  checks whose result changed, and the headlines report the score movement.
+- **Password expiry.** A maximum password age of 365 days or longer, up to never expires, meets the
+  standard. Never-expiring passwords need MFA, recorded in the new `$script:MfaAttestation` block. The
+  privileged-group open item for non-expiring passwords now covers only accounts without attested MFA,
+  and the Privileged groups view marks the others *MFA attested*.
+- **`-ScanDomainControllers`** reads SMB signing, LDAP signing and channel binding, the NTLM level, LM
+  hash storage and the Print Spooler from each domain controller. **`-SkipBaseline`** turns the
+  baseline off.
+- **New CSV:** `Baseline.csv`, every check with its result, items and references.
+- **Fix:** in LDAP fallback mode (ADWS unreachable) the cleanup views failed with "Get-LdapVals is not
+  recognized". They now run.
 
 ### New in 3.17.0
 
@@ -423,6 +479,10 @@ should be held, and the committee packet asks for exactly the changes each accou
 - Focus areas match on setting names and category paths. A control implemented through an unusual
   custom ADMX or a preference item may not be matched — open an issue with the setting name and it can
   be added.
+- The security baseline reads configuration, not effective state on every computer. Domain controller
+  checks read Group Policy unless `-ScanDomainControllers` is used. MFA is taken from management's
+  attestation, not detected. The AD backup check reads the marker Active Directory updates when a
+  backup uses its VSS writer; backups that bypass the writer are not seen.
 - This tool reports configuration. **It is not an audit, a risk assessment, or a substitute for
   either.**
 

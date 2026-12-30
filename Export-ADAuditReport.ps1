@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    AuditHat - Active Directory and Group Policy audit report. Version 3.17.0
+    AuditHat - Active Directory and Group Policy audit report. Version 3.18.0
     https://audithat.com
 
     Produces a detailed HTML review of every GPO in the domain, plus a separate
@@ -17,12 +17,15 @@
       Cleanup-*.csv                               <- disabled / stale accounts
       LogonRestrictions.csv                       <- per-user logon limits
       ServiceAccounts.csv                         <- service accounts and their logon restriction
+      Baseline.csv                                <- every security baseline check and result
       AllUsers.csv                                <- every user account, for the auditor
       Drift-Changes.csv                           <- every change in the drift window
       ad-snapshot.json                            <- state, for the next run's comparison
 
     The detailed report has a left navigation with separate views:
       Focus areas       - which GPOs configure each area auditors ask about
+      Security baseline - 41 Active Directory hardening checks anchored on
+                          NIST CSF 2.0 and the CRI Profile, scored by area
       Privileged groups - Administrators / Domain / Enterprise / Schema Admins
       Logon restrictions- per-user logon hours (7x24 grid), workstations, expiry
       Service accounts  - what looks like a service account, whether it is
@@ -79,6 +82,17 @@
     Skip the service account review (which accounts look like service accounts,
     and whether anything stops them logging on interactively).
 
+.PARAMETER SkipBaseline
+    Skip the AD security baseline (the hardening checks anchored on NIST CSF 2.0
+    and the CRI Profile).
+
+.PARAMETER ScanDomainControllers
+    For the security baseline, also read each domain controller's effective
+    settings: SMB signing, LDAP signing and channel binding, the NTLM level,
+    LAN Manager hash storage (remote registry, read-only) and the Print Spooler
+    service. Needs the Remote Registry service and RPC access to each DC.
+    Without it those checks are read from Group Policy.
+
 .PARAMETER SkipCommitteeReport
     Skip the separate committee review HTML (AD-Committee-Review-<domain>-YYYYMMDD.html).
 
@@ -115,6 +129,9 @@
 .EXAMPLE
     .\Export-ADAuditReport.ps1 -OutputPath D:\Audit -Name '*Baseline*' -ShowWhenDone
 
+.EXAMPLE
+    .\Export-ADAuditReport.ps1 -ScanDomainControllers
+
 .NOTES
     Read-only. Requires GPO Read permission on every GPO you want reported
     (Domain Admins / GPO readers). Run in an elevated-ish context that can read SYSVOL.
@@ -139,6 +156,8 @@ param(
     [switch]   $SkipCleanup,
     [switch]   $SkipServiceAccounts,
     [switch]   $SkipCommitteeReport,
+    [switch]   $SkipBaseline,
+    [switch]   $ScanDomainControllers,
     [int]      $UtcOffsetHours = 9999,
     [int]      $StaleUserDays = 30,
     [int]      $StaleComputerDays = 60,
@@ -207,7 +226,7 @@ $Branding = @{
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
-$script:ScriptVersion = '3.17.0'
+$script:ScriptVersion = '3.18.0'
 $script:ScriptName    = 'Export-ADAuditReport.ps1'
 
 # ---- resolve the branding block into what the rest of the script uses
@@ -511,7 +530,7 @@ $script:Recommendations = @{
     'lockout-disabled' = 'Create a lockout policy that locks the account after 5 invalid attempts for 60 minutes, with the failed-attempt counter resetting after 15 minutes. During that hour only an administrator can unlock it, so unlock requests go through the help desk and are ticketed. If every lockout must be released by an administrator, set the duration to 0 (locked until unlocked). A threshold of 0 - the current setting - means an attacker can guess passwords indefinitely.'
     'priv-disabled'    = 'Review the administrative accounts. Remove every disabled account from Domain Admins, Enterprise Admins, Schema Admins and Administrators, and make removal from privileged groups a step in the deprovisioning checklist.'
     'priv-stale'       = 'Review the administrative accounts. Confirm each unused privileged account is still needed; disable or delete those that are not, and document the owner and business need for any that remain.'
-    'priv-pne'         = 'Review the administrative accounts. Remove "Password never expires" from interactive admin accounts. Move service accounts to group Managed Service Accounts (gMSA) where the application supports it; where it does not, document the exception and rotate the password on a defined schedule.'
+    'priv-pne'         = 'A password that never expires meets the standard when multi-factor authentication protects the account. For each account listed, either confirm MFA is enforced for it and record that in the MFA attestation block at the top of the script, or apply a fine-grained password policy with a maximum password age of 365 days or longer. Move service accounts to group Managed Service Accounts (gMSA) where the application supports it; where it does not, document the exception and rotate the password on a defined schedule.'
     'stale-users'      = 'Review each account with the account owner or their manager. Disable accounts that are no longer needed and delete them after the retention period in the deprovisioning procedure.'
     'stale-computers'  = 'Confirm each computer has been retired or replaced, then disable and remove the account. Reconcile against the hardware asset inventory.'
     'svc-interactive'  = 'Restrict these accounts, or convert them to managed service accounts. To restrict: put the service accounts in a security group and add that group to "Deny log on locally" and "Deny log on through Remote Desktop Services" in a GPO linked where they could otherwise sign in - leaving "Log on as a service" and "Log on as a batch job" in place, because services and scheduled tasks need those and removing them stops the application. To convert: a group Managed Service Account (gMSA) has its password owned by Active Directory, which generates it at 240 random characters and ROTATES IT AUTOMATICALLY every 30 days by default, releasing it only to the hosts you authorise. Nobody ever knows the password, it cannot be typed at a logon prompt, and it never needs manual rotation - which also removes the password-never-expires exception. The domain needs a KDS root key and the application must support gMSA (SQL Server, IIS application pools and scheduled tasks do; many third-party applications do not). Where neither is possible, document the exception and rotate the password on a defined schedule. The change request carries the full service account standard so the remaining controls can be applied in the same change.'
@@ -577,6 +596,270 @@ $script:RecommendedSettings = @{
 }
 $script:RecommendedSettings['lockout-disabled'] = $script:RecommendedSettings['lockout']
 $script:RecommendedSettings['banner-partial']   = $script:RecommendedSettings['banner']
+
+# ------------------------------------------------- security baseline -------
+# The AD security baseline: Active Directory hardening checks anchored on
+# NIST CSF 2.0 and the CRI Profile, with the setting-level expectation taken
+# from NIST SP 800-53 Rev 5 and NIST SP 800-63B. Each check also carries the
+# FFIEC and CIS Controls v8 reference. EDIT the thresholds below to match the
+# institution's own standard; every report picks them up.
+
+# Passwords. Current NIST guidance (SP 800-63B) is long passwords and no forced
+# periodic change. A maximum password age of BaselineMaxPwdAgeDays or longer is
+# the standard; "never expires" meets it when MFA covers the account (below).
+# A shorter maximum age is reported as informational, not as a shortfall.
+$script:BaselineMinPwdLength      = 14     # domain minimum password length
+$script:BaselineMinPwdLengthFloor = 8      # below this is a failure, not a warning
+$script:BaselineAdminPwdLength    = 15     # minimum a PSO should enforce for administrators
+$script:BaselineMaxPwdAgeDays     = 365    # 1 year or longer, up to never
+$script:BaselinePwdHistory        = 24
+$script:BaselineLockoutMax        = 10     # lockout threshold of 1 to this many attempts
+$script:BaselineKrbtgtMaxDays     = 180    # change the krbtgt password at least this often
+$script:BaselineBackupMaxDays     = 7      # newest Active Directory backup should be this recent
+$script:BaselineLapsPassPct       = 100    # LAPS coverage of active Windows computers to pass
+$script:BaselineLapsWarnPct       = 90     # ... and below this it is a failure
+
+# MFA attestation. Multi-factor authentication usually lives outside Active
+# Directory (Duo, Microsoft Entra ID, a VPN or RDP gateway), so the script
+# cannot read it. Once management has confirmed MFA is enforced, record it
+# here. The report labels everything that relies on it "management-attested".
+$script:MfaAttestation = @{
+    Attested   = $false                     # $true once management confirms MFA is enforced
+    Groups     = @()                        # groups whose members MFA covers, e.g. @('Domain Users'). '*' = every account
+    Accounts   = @()                        # individual accounts covered, by sAMAccountName
+    Provider   = ''                         # e.g. 'Duo Security' or 'Microsoft Entra ID'
+    Coverage   = ''                         # what it protects, e.g. 'Workstation logon, RDP, VPN and Microsoft 365'
+    AttestedBy = ''                         # who confirmed it
+    AttestedOn = ''                         # when, yyyy-MM-dd
+}
+
+# Reference strings shared by many checks
+$script:BlFfiecUser = 'FFIEC IS II.C.7 User Security Controls'
+$script:BlFfiecPriv = 'FFIEC IS II.C.7 User Security Controls (least privilege, access rights administration)'
+$script:BlFfiecLog  = 'FFIEC IS II.C.15 Logical Security'
+$script:BlFfiecDsgn = 'FFIEC IS II.C.2 Technology Design; Architecture, Infrastructure and Operations booklet'
+$script:BlFfiecBcm  = 'FFIEC Business Continuity Management booklet'
+$script:BlFfiecMon  = 'FFIEC IS II.C Risk Mitigation (logging and monitoring)'
+
+# Where each Group Policy setting lives, for the change requests
+$script:GpoPathSecOptDc = 'Computer Configuration > Policies > Windows Settings > Security Settings > Local Policies > Security Options (GPO linked to the Domain Controllers OU)'
+$script:GpoPathSvcDc    = 'Computer Configuration > Policies > Windows Settings > Security Settings > System Services (GPO linked to the Domain Controllers OU)'
+
+function New-BlCheck {
+    param([string]$Id, [string]$Area, [string]$Title, [string]$Sev, [string]$Csf, [string]$Sp,
+          [string]$Ffiec, [string]$Cis, [string]$Expected, [string]$Exec, [string]$Fix,
+          [string]$Path = '', [string]$Linked = '')
+    # Linked: the key(s) of an open item the report already raises for the same
+    # condition, separated by '|'. When that item is raised, the check does not
+    # raise a second one - it still counts in the score.
+    [pscustomobject]@{
+        Id = $Id; Area = $Area; Title = $Title; Sev = $Sev; Csf = $Csf; Sp = $Sp; Ffiec = $Ffiec
+        Cis = $Cis; Expected = $Expected; Exec = $Exec; Fix = $Fix; Path = $Path; Linked = $Linked
+    }
+}
+
+# The order the areas are shown in, with the NIST CSF 2.0 category each rolls up to
+$script:BaselineAreas = @(
+    [pscustomobject]@{ Name = 'Authentication and passwords'; Csf = 'PR.AA'; Plain = 'How people and services prove who they are' }
+    [pscustomobject]@{ Name = 'Account hygiene';              Csf = 'PR.AA'; Plain = 'Accounts with weak or unsafe settings' }
+    [pscustomobject]@{ Name = 'Privileged access';            Csf = 'PR.AA'; Plain = 'Who holds administrative control of the domain' }
+    [pscustomobject]@{ Name = 'Directory configuration';      Csf = 'PR.PS'; Plain = 'How the directory itself is configured' }
+    [pscustomobject]@{ Name = 'Domain controller hardening';  Csf = 'PR.PS'; Plain = 'Protections on the servers that run Active Directory' }
+    [pscustomobject]@{ Name = 'Platform support';             Csf = 'PR.PS'; Plain = 'Operating systems that still receive security updates' }
+    [pscustomobject]@{ Name = 'Resilience and monitoring';    Csf = 'PR.DS'; Plain = 'Recovering the directory and recording what happens in it' }
+)
+
+$script:BaselineChecks = @(
+
+    # ---- authentication and passwords
+    (New-BlCheck 'AD-01' 'Authentication and passwords' 'Minimum password length' 'Medium' 'PR.AA-01' 'IA-5(1)' $script:BlFfiecUser '5.2' `
+        ('{0} characters or more' -f $script:BaselineMinPwdLength) `
+        'Short passwords can be guessed or cracked quickly.' `
+        ('Set "Minimum password length" to {0} or more in the GPO linked at the domain root (normally Default Domain Policy). NIST SP 800-63B favours length over complexity rules.' -f $script:BaselineMinPwdLength) `
+        $script:GpoPathPwd 'pwd')
+    (New-BlCheck 'AD-02' 'Authentication and passwords' 'Maximum password age' 'Medium' 'PR.AA-01' 'IA-5(1)' $script:BlFfiecUser '5.2' `
+        ('{0} days or longer; never expires when MFA covers the accounts' -f $script:BaselineMaxPwdAgeDays) `
+        'Passwords that never expire are acceptable only where multi-factor authentication protects the accounts.' `
+        ('Either confirm that MFA covers user sign-in and record it in the MFA attestation block at the top of the script, or set "Maximum password age" to {0} days or longer. Current NIST guidance (SP 800-63B) is not to force frequent password changes; change a password when there is evidence it has been compromised.' -f $script:BaselineMaxPwdAgeDays) `
+        $script:GpoPathPwd)
+    (New-BlCheck 'AD-03' 'Authentication and passwords' 'Password history' 'Low' 'PR.AA-01' 'IA-5(1)' $script:BlFfiecUser '5.2' `
+        ('{0} passwords remembered' -f $script:BaselinePwdHistory) `
+        'Without a history, users can put back a password that was previously exposed.' `
+        ('Set "Enforce password history" to {0} in the GPO linked at the domain root.' -f $script:BaselinePwdHistory) `
+        $script:GpoPathPwd 'pwd')
+    (New-BlCheck 'AD-04' 'Authentication and passwords' 'Account lockout threshold' 'High' 'PR.AA-03' 'AC-7' $script:BlFfiecUser '6.3' `
+        ('Lock after 1 to {0} invalid attempts' -f $script:BaselineLockoutMax) `
+        'Without lockout, an attacker can guess passwords without limit.' `
+        $script:Recommendations['lockout'] `
+        $script:GpoPathLockout 'lockout|lockout-disabled')
+    (New-BlCheck 'AD-05' 'Authentication and passwords' 'Reversible password encryption' 'High' 'PR.AA-01' 'IA-5(1), SC-28' $script:BlFfiecUser '3.11' `
+        'Disabled in the domain policy and on every account' `
+        'Passwords stored with reversible encryption can be recovered in clear text by anyone who obtains a copy of the directory.' `
+        'Disable "Store passwords using reversible encryption" in the domain password policy and clear "Store password using reversible encryption" on each account listed, then have those passwords changed. The old reversible copy is removed only when the password changes.' `
+        $script:GpoPathPwd)
+    (New-BlCheck 'AD-06' 'Authentication and passwords' 'Multi-factor authentication (management-attested)' 'High' 'PR.AA-03' 'IA-2(1), IA-2(2)' $script:BlFfiecUser '6.3, 6.4, 6.5' `
+        'MFA enforced for administrators and remote access, attested by management' `
+        'Multi-factor authentication is the control that makes a stolen password insufficient on its own.' `
+        'Confirm with the MFA provider that MFA is enforced for every administrative account and all remote access, then record the attestation (provider, coverage, who confirmed it and when) in the MFA attestation block at the top of the script. Keep the provider''s enforcement report with the committee packet as evidence.')
+    (New-BlCheck 'AD-07' 'Authentication and passwords' 'Stronger password policy for administrators' 'Medium' 'PR.AA-01' 'IA-5(1), AC-6(5)' $script:BlFfiecUser '5.2, 5.4' `
+        ('A fine-grained password policy (PSO) of {0}+ characters covers every privileged account' -f $script:BaselineAdminPwdLength) `
+        'Administrative passwords protect the whole domain and should be longer than ordinary ones.' `
+        ('Create a password settings object (PSO) with a minimum length of {0} or more and apply it to Domain Admins, Enterprise Admins, Schema Admins and Administrators (or a group containing every administrative account).' -f $script:BaselineAdminPwdLength))
+
+    # ---- account hygiene
+    (New-BlCheck 'AD-08' 'Account hygiene' 'Accounts allowed a blank password' 'High' 'PR.AA-01' 'IA-5' $script:BlFfiecUser '5.2' `
+        'No enabled account has "password not required" set' `
+        'An account flagged "password not required" can be given an empty password, whatever the password policy says.' `
+        'Clear the PASSWD_NOTREQD flag on each account listed (Set-ADUser <account> -PasswordNotRequired $false) and set a compliant password. Find out which provisioning process set the flag and correct it.')
+    (New-BlCheck 'AD-09' 'Account hygiene' 'Kerberos pre-authentication' 'High' 'PR.AA-03' 'IA-2, IA-5' $script:BlFfiecUser '5.2' `
+        'Pre-authentication required on every enabled account' `
+        'Accounts without Kerberos pre-authentication let anyone request data that can be cracked offline to recover the password (AS-REP roasting).' `
+        'Untick "Do not require Kerberos preauthentication" on each account listed. Confirm first with the owner that no legacy application depends on it.')
+    (New-BlCheck 'AD-10' 'Account hygiene' 'DES-only Kerberos encryption' 'Medium' 'PR.DS-02' 'SC-13' $script:BlFfiecUser '3.10' `
+        'No account is limited to DES encryption' `
+        'DES encryption is obsolete and can be broken.' `
+        'Untick "Use Kerberos DES encryption types for this account" on each account listed, then reset the password so AES keys are generated.')
+    (New-BlCheck 'AD-11' 'Account hygiene' 'krbtgt password age' 'High' 'PR.AA-01' 'IA-5, SC-12' $script:BlFfiecUser '5.2' `
+        ('Changed within the last {0} days' -f $script:BaselineKrbtgtMaxDays) `
+        'The krbtgt password signs every Kerberos ticket. Whoever obtains it can forge access to anything in the domain (a "golden ticket") until it is changed twice.' `
+        'Change the krbtgt password twice, at least 10 hours apart (longer than the maximum ticket lifetime), using Microsoft''s New-KrbtgtKeys script or the documented manual procedure. Schedule it at least every 180 days and after any suspected compromise or departure of a domain administrator.')
+    (New-BlCheck 'AD-12' 'Account hygiene' 'Guest account' 'Medium' 'PR.AA-05' 'AC-2, CM-7' $script:BlFfiecUser '4.7' `
+        'Disabled' `
+        'An enabled Guest account allows sign-in without a known identity.' `
+        'Disable the built-in Guest account.')
+    (New-BlCheck 'AD-13' 'Account hygiene' 'Dormant enabled accounts' 'Medium' 'PR.AA-01' 'AC-2(3)' $script:BlFfiecUser '5.3' `
+        'No enabled account unused beyond the stale threshold' `
+        'Dormant accounts are unmonitored ways in.' `
+        $script:Recommendations['stale-users'] '' 'stale-users')
+
+    # ---- privileged access
+    (New-BlCheck 'AD-14' 'Privileged access' 'Privileged accounts open to Kerberoasting' 'High' 'PR.AA-05' 'AC-6(5), IA-5' $script:BlFfiecPriv '5.4' `
+        'No privileged account has a service principal name' `
+        'A privileged account with a service principal name lets any domain user request a ticket that can be cracked offline to recover an administrator password.' `
+        'Remove the service principal name from each account listed, or move the service to a separate, non-privileged account (preferably a gMSA). Where an SPN must stay, set a 25+ character password and allow AES only.')
+    (New-BlCheck 'AD-15' 'Privileged access' 'Administrator credential protection' 'Medium' 'PR.AA-05' 'AC-6(5), IA-2' $script:BlFfiecPriv '5.4' `
+        'Every enabled privileged account is in Protected Users or marked "sensitive and cannot be delegated"' `
+        'Administrative credentials left unprotected can be cached or delegated to other servers, where they can be stolen.' `
+        'Add administrative user accounts to the Protected Users group (test first: it blocks NTLM, DES/RC4 and delegation for those accounts), or at least tick "Account is sensitive and cannot be delegated". Do not add service accounts or computer accounts to Protected Users.')
+    (New-BlCheck 'AD-16' 'Privileged access' 'Schema Admins membership' 'Medium' 'PR.AA-05' 'AC-6(5)' $script:BlFfiecPriv '5.4, 6.8' `
+        'Empty except during an approved schema change' `
+        'Schema Admins can change the structure of the whole forest and is only needed during schema updates.' `
+        'Remove every member from Schema Admins. Add an account only for an approved schema change and remove it afterwards.')
+    (New-BlCheck 'AD-17' 'Privileged access' 'Operator and DnsAdmins groups' 'Medium' 'PR.AA-05' 'AC-6, AC-6(5)' $script:BlFfiecPriv '5.4, 6.8' `
+        'Account, Server, Print and Backup Operators and DnsAdmins are empty or hold only approved accounts' `
+        'These built-in groups carry rights that lead to full control of a domain controller, and are often overlooked in access reviews.' `
+        'Review each member listed. Remove those without an approved need and grant only the specific rights required. Include these groups in the periodic privileged access review.')
+    (New-BlCheck 'AD-18' 'Privileged access' 'Former administrators still protected (adminCount)' 'Low' 'PR.AA-05' 'AC-2, AC-6' $script:BlFfiecPriv '5.4' `
+        'No enabled account has adminCount = 1 without being in a protected group' `
+        'Accounts that once held administrative rights keep locked-down permissions and are easy to overlook in reviews.' `
+        'Confirm each account listed no longer needs privileged access, then clear adminCount (set it to 0) and re-enable permission inheritance on the account.')
+    (New-BlCheck 'AD-19' 'Privileged access' 'SID history' 'Medium' 'PR.AA-05' 'AC-3, AC-6' $script:BlFfiecPriv '5.4' `
+        'No account or group carries SID history' `
+        'SID history left over from a migration can silently grant the rights of another account, including privileged ones.' `
+        'Confirm the migration that added the SID history is complete, then remove sIDHistory from each object listed.')
+    (New-BlCheck 'AD-20' 'Privileged access' 'Unconstrained delegation' 'High' 'PR.AA-05' 'AC-6' $script:BlFfiecPriv '5.4' `
+        'Only domain controllers are trusted for unconstrained delegation' `
+        'A server trusted for unconstrained delegation keeps the credentials of everyone who connects to it, including administrators; compromising it compromises them.' `
+        'Change each account listed to constrained delegation to the specific services it needs ("Trust this computer for delegation to specified services only"), or remove delegation. Mark administrative accounts "sensitive and cannot be delegated".')
+    (New-BlCheck 'AD-21' 'Privileged access' 'Directory replication rights (DCSync)' 'High' 'PR.AA-05' 'AC-3, AC-6(5)' $script:BlFfiecPriv '5.4, 6.8' `
+        'Only domain controllers and administrators can replicate password data' `
+        'Any account with "Replicating Directory Changes All" can extract every password hash in the domain without touching a domain controller.' `
+        'Remove the replication permissions from each principal listed on the domain root object (Active Directory Users and Computers > domain > Properties > Security > Advanced). The Microsoft Entra Connect sync account legitimately holds them; confirm any such account is the current one and is protected as a privileged account.')
+    (New-BlCheck 'AD-22' 'Privileged access' 'AdminSDHolder permissions' 'High' 'PR.AA-05' 'AC-3, AC-6' $script:BlFfiecPriv '5.4' `
+        'Only SYSTEM, Domain Admins, Enterprise Admins and Administrators have control of AdminSDHolder' `
+        'Permissions on AdminSDHolder are copied to every administrative account every hour, so an extra entry there is a persistent backdoor to all of them.' `
+        'Remove each entry listed from the AdminSDHolder object (CN=AdminSDHolder,CN=System) and investigate how it was added.')
+    (New-BlCheck 'AD-23' 'Privileged access' 'Who can edit Group Policy' 'Medium' 'PR.AA-05' 'CM-5, AC-6' $script:BlFfiecPriv '5.4, 4.1' `
+        'Only Domain Admins, Enterprise Admins and SYSTEM can edit GPOs' `
+        'Anyone who can edit a Group Policy Object can run code on every computer it applies to.' `
+        'Remove edit rights from each principal listed (Group Policy Management > GPO > Delegation), or record the approved delegation and its owner.')
+    (New-BlCheck 'AD-24' 'Privileged access' 'Disabled accounts in privileged groups' 'High' 'PR.AA-05' 'AC-2' $script:BlFfiecPriv '5.3' `
+        'No disabled account remains in a privileged group' `
+        'Disabled accounts in administrative groups regain full control the moment they are re-enabled.' `
+        $script:Recommendations['priv-disabled'] '' 'priv-disabled')
+
+    # ---- directory configuration
+    (New-BlCheck 'AD-25' 'Directory configuration' 'Domain and forest functional level' 'Medium' 'PR.PS-01' 'CM-6' $script:BlFfiecDsgn '4.1' `
+        'Windows Server 2016 or higher' `
+        'Older functional levels hold back security features such as Protected Users protections, Kerberos armoring and authentication policies.' `
+        'Once every domain controller runs Windows Server 2016 or later, raise the domain functional level and then the forest functional level to Windows Server 2016 (Active Directory Domains and Trusts). The change is one-way; take a backup first.')
+    (New-BlCheck 'AD-26' 'Directory configuration' 'Who can join computers to the domain' 'Medium' 'PR.PS-01' 'CM-6, AC-2' $script:BlFfiecDsgn '4.1' `
+        'ms-DS-MachineAccountQuota = 0' `
+        'By default any user can add up to 10 computers to the domain, which several attacks rely on.' `
+        'Set ms-DS-MachineAccountQuota to 0 on the domain object and delegate "Create computer objects" on the workstation OUs to the IT staff who join computers.')
+    (New-BlCheck 'AD-27' 'Directory configuration' 'Pre-Windows 2000 Compatible Access' 'Medium' 'PR.AA-05' 'AC-3, CM-6' $script:BlFfiecLog '3.3' `
+        'Does not contain Everyone or Anonymous Logon' `
+        'Everyone or Anonymous Logon in this group lets unauthenticated users read user and group information.' `
+        'Remove Everyone and Anonymous Logon from the Pre-Windows 2000 Compatible Access group. Test first with any legacy NAS or application that reads the directory anonymously.')
+    (New-BlCheck 'AD-28' 'Directory configuration' 'Active Directory Recycle Bin' 'Low' 'PR.DS-11' 'CP-10' $script:BlFfiecBcm '11.1' `
+        'Enabled' `
+        'Without the Recycle Bin, a deleted account or OU cannot be restored with its group memberships intact.' `
+        'Enable the Recycle Bin (Active Directory Administrative Center > domain > Enable Recycle Bin, or Enable-ADOptionalFeature). It requires the Windows Server 2008 R2 forest functional level and cannot be turned off.')
+    (New-BlCheck 'AD-29' 'Directory configuration' 'Tombstone lifetime' 'Low' 'PR.DS-11' 'CP-10, CM-6' $script:BlFfiecBcm '11.1' `
+        '180 days or more' `
+        'The tombstone lifetime limits how old a usable Active Directory backup can be.' `
+        'Set tombstoneLifetime to 180 on CN=Directory Service,CN=Windows NT,CN=Services in the configuration partition.')
+    (New-BlCheck 'AD-30' 'Directory configuration' 'Trust SID filtering' 'High' 'PR.AA-05' 'AC-3, AC-20' $script:BlFfiecLog '6.8' `
+        'Every external and forest trust filters SIDs' `
+        'A trust without SID filtering lets the other domain claim the rights of accounts in this one, including Domain Admins.' `
+        'Enable SID filtering on each trust listed (netdom trust <this domain> /domain:<other> /quarantine:yes for external trusts; /enablesidhistory:no for forest trusts). Remove trusts that are no longer needed.')
+    (New-BlCheck 'AD-31' 'Directory configuration' 'Local administrator passwords (LAPS)' 'High' 'PR.AA-01' 'IA-5, AC-2' $script:BlFfiecUser '5.2, 4.7' `
+        ('LAPS manages the local administrator password on {0}% of active Windows computers' -f $script:BaselineLapsPassPct) `
+        'Where every computer shares a local administrator password, one stolen password opens them all.' `
+        'Deploy Windows LAPS (built into current Windows) by GPO to every workstation and member server, and confirm each computer has written a password. Restrict who can read the passwords.')
+
+    # ---- domain controller hardening
+    (New-BlCheck 'AD-32' 'Domain controller hardening' 'SMB signing on domain controllers' 'High' 'PR.DS-02' 'SC-8, SC-23' $script:BlFfiecDsgn '3.10' `
+        'Microsoft network server: Digitally sign communications (always) = Enabled' `
+        'Without required SMB signing, connections to domain controllers can be intercepted and relayed.' `
+        'Set "Microsoft network server: Digitally sign communications (always)" to Enabled in a GPO linked to the Domain Controllers OU (Default Domain Controllers Policy sets it by default).' `
+        $script:GpoPathSecOptDc)
+    (New-BlCheck 'AD-33' 'Domain controller hardening' 'LDAP signing' 'High' 'PR.DS-02' 'SC-8, SC-23' $script:BlFfiecDsgn '3.10' `
+        'Domain controller: LDAP server signing requirements = Require signing' `
+        'Unsigned LDAP lets an attacker on the network relay credentials to a domain controller and change the directory.' `
+        'Set "Domain controller: LDAP server signing requirements" to "Require signing" in a GPO linked to the Domain Controllers OU. First check the Directory Service event log for event 2889, which lists clients still binding without signing.' `
+        $script:GpoPathSecOptDc)
+    (New-BlCheck 'AD-34' 'Domain controller hardening' 'LDAP channel binding' 'Medium' 'PR.DS-02' 'SC-8, SC-23' $script:BlFfiecDsgn '3.10' `
+        'Domain controller: LDAP server channel binding token requirements = Always' `
+        'Without channel binding, LDAPS connections can still be relayed.' `
+        'Set "Domain controller: LDAP server channel binding token requirements" to "Always" in a GPO linked to the Domain Controllers OU, after checking event 3039 for clients that would fail.' `
+        $script:GpoPathSecOptDc)
+    (New-BlCheck 'AD-35' 'Domain controller hardening' 'NTLM authentication level' 'High' 'PR.AA-03' 'IA-5, SC-8' $script:BlFfiecDsgn '3.10' `
+        'Network security: LAN Manager authentication level = Send NTLMv2 response only. Refuse LM & NTLM' `
+        'LM and NTLMv1 responses can be cracked or relayed almost immediately.' `
+        'Set "Network security: LAN Manager authentication level" to "Send NTLMv2 response only. Refuse LM & NTLM" in a GPO linked at the domain root. Audit NTLM use first if legacy devices (copiers, NAS) authenticate to the domain.' `
+        $script:GpoPathSecOpt)
+    (New-BlCheck 'AD-36' 'Domain controller hardening' 'LAN Manager hash storage' 'Medium' 'PR.DS-01' 'IA-5(1), SC-28' $script:BlFfiecDsgn '3.11' `
+        'Network security: Do not store LAN Manager hash value on next password change = Enabled' `
+        'LAN Manager hashes can be cracked in seconds.' `
+        'Set "Network security: Do not store LAN Manager hash value on next password change" to Enabled in a GPO linked at the domain root.' `
+        $script:GpoPathSecOpt)
+    (New-BlCheck 'AD-37' 'Domain controller hardening' 'Print Spooler on domain controllers' 'High' 'PR.PS-01' 'CM-7' $script:BlFfiecDsgn '4.8' `
+        'Print Spooler disabled on every domain controller' `
+        'The Print Spooler on a domain controller can be used to force it to authenticate to an attacker (PrintNightmare and related attacks).' `
+        'Set the Print Spooler service to Disabled in a GPO linked to the Domain Controllers OU. Domain controllers should not be print servers.' `
+        $script:GpoPathSvcDc)
+    (New-BlCheck 'AD-38' 'Domain controller hardening' 'Domain controller operating systems' 'High' 'PR.PS-02' 'SI-2, SA-22' $script:BlFfiecDsgn '2.2' `
+        'Every domain controller runs a Windows Server version that receives security updates' `
+        'A domain controller without security updates exposes the whole domain to known, published attacks.' `
+        'Plan and schedule replacement of each domain controller listed with a supported Windows Server version, then demote the old one.')
+
+    # ---- platform support
+    (New-BlCheck 'AD-39' 'Platform support' 'Computers on unsupported Windows versions' 'High' 'PR.PS-02' 'SA-22, SI-2' $script:BlFfiecDsgn '2.2' `
+        'No active computer runs a Windows version past end of support' `
+        'Computers that no longer receive security updates cannot be patched against new attacks.' `
+        'Replace or upgrade each computer listed. Where that is not possible yet, record the exception, enrol it in Extended Security Updates if available, and isolate it on the network.')
+
+    # ---- resilience and monitoring
+    (New-BlCheck 'AD-40' 'Resilience and monitoring' 'Active Directory backup' 'High' 'PR.DS-11' 'CP-9' $script:BlFfiecBcm '11.2' `
+        ('A system-state backup of the directory within the last {0} days' -f $script:BaselineBackupMaxDays) `
+        'Without a recent backup the directory cannot be recovered after ransomware or corruption.' `
+        'Take a system-state backup of at least one domain controller per domain every day with a backup product that uses the Active Directory VSS writer, keep copies offline or immutable, and test a restore at least annually.')
+    (New-BlCheck 'AD-41' 'Resilience and monitoring' 'Audit policy' 'High' 'DE.CM-03' 'AU-2, AU-12' $script:BlFfiecMon '8.2' `
+        'An applying GPO configures audit policy' `
+        'Without an audit policy there is no record of sign-ins, account changes or privilege use to investigate.' `
+        $script:Recommendations['audit'] $script:GpoPathAudit 'audit')
+)
 
 # Recommended logon banner, offered when the domain has none configured.
 # Deliberately generic so it can be used as a standard configuration anywhere.
@@ -1048,14 +1331,14 @@ function Get-LdapSidFilter {
 
 function Invoke-LdapSearch {
     <# Returns raw SearchResult objects. Kept as its own function so it can be stubbed. #>
-    param([string]$Root, [string]$Filter, [string[]]$Props)
+    param([string]$Root, [string]$Filter, [string[]]$Props, [string]$Scope = 'Subtree')
 
     $entry = New-Object System.DirectoryServices.DirectoryEntry($Root)
     $ds = New-Object System.DirectoryServices.DirectorySearcher($entry)
     $ds.Filter     = $Filter
-    $ds.PageSize   = 1000
     $ds.SizeLimit  = 0
-    $ds.SearchScope = 'Subtree'
+    $ds.SearchScope = $Scope
+    if ($Scope -ne 'Base') { $ds.PageSize = 1000 }
     foreach ($p in $Props) { [void]$ds.PropertiesToLoad.Add($p) }
     try   { return @($ds.FindAll()) }
     finally { $ds.Dispose(); $entry.Dispose() }
@@ -1070,6 +1353,19 @@ function Get-LdapVal {
     }
     catch { }
     return $null
+}
+
+function Get-LdapVals {
+    <# Every value of a multi-valued attribute, as strings. #>
+    param($Result, [string]$Name)
+    $out = @()
+    try {
+        if ($Result.Properties.Contains($Name)) {
+            foreach ($v in $Result.Properties[$Name]) { $out += [string]$v }
+        }
+    }
+    catch { }
+    return $out
 }
 
 function ConvertFrom-AdFileTime {
@@ -2114,19 +2410,6 @@ $script:CatchAllPrincipals = @('everyone', 'authenticated users', 'domain users'
 # group name -> recursive member sAMAccountNames, filled on demand
 $script:GroupMemberCache = @{}
 
-function Get-LdapVals {
-    <# Every value of a multi-valued attribute, as strings. #>
-    param($Result, [string]$Name)
-    $out = @()
-    try {
-        if ($Result.Properties.Contains($Name)) {
-            foreach ($v in $Result.Properties[$Name]) { $out += [string]$v }
-        }
-    }
-    catch { }
-    return $out
-}
-
 function Get-PrincipalLeaf {
     <# "CONTOSO\Svc Accounts" / "BUILTIN\Users" / "CN=x,..." -> "svc accounts" #>
     param([string]$Name)
@@ -2594,6 +2877,889 @@ if ($null -eq $svcReview) {
     }
 }
 
+# ======================================================= SECURITY BASELINE ==
+# Runs the checks in $script:BaselineChecks. Read-only throughout: LDAP reads,
+# the Group Policy settings already collected above and, with
+# -ScanDomainControllers, read-only registry and service queries against each
+# domain controller. Every check that cannot be evaluated is reported as
+# NOT CHECKED, never as passing.
+
+$script:MfaCoveredCache = $null
+
+function Get-MfaAttestationText {
+    $m = $script:MfaAttestation
+    if (-not ($m -and $m['Attested'])) { return 'Not attested' }
+    $parts = @()
+    if ($m['Provider']) { $parts += [string]$m['Provider'] }
+    if ($m['Coverage']) { $parts += [string]$m['Coverage'] }
+    $who = @()
+    if ($m['AttestedBy']) { $who += ('by ' + [string]$m['AttestedBy']) }
+    if ($m['AttestedOn']) { $who += ('on ' + [string]$m['AttestedOn']) }
+    $t = 'Attested by management'
+    if ($parts.Count -gt 0) { $t += ': ' + ($parts -join ' - ') }
+    if ($who.Count -gt 0)   { $t += ' (' + ($who -join ' ') + ')' }
+    return $t
+}
+
+function Test-MfaCoversAll {
+    <# '*' or Domain Users in the attested groups means every account. #>
+    $m = $script:MfaAttestation
+    if (-not ($m -and $m['Attested'])) { return $false }
+    $g = @(@($m['Groups']) | ForEach-Object { "$_".Trim().ToLower() })
+    return (($g -contains '*') -or ($g -contains 'domain users'))
+}
+
+function Test-MfaCovered {
+    <# Is this account covered by the management-attested MFA? #>
+    param([string]$Sam)
+    $m = $script:MfaAttestation
+    if (-not ($m -and $m['Attested'])) { return $false }
+    if (Test-MfaCoversAll) { return $true }
+    if ($null -eq $script:MfaCoveredCache) {
+        $set = @{}
+        foreach ($a in @($m['Accounts'])) { if ($a) { $set["$a".Trim().ToLower()] = $true } }
+        foreach ($g in @($m['Groups'])) {
+            if (-not $g) { continue }
+            foreach ($s in @(Get-GroupMemberSams -Server $Server -GroupName ([string]$g))) { $set[$s] = $true }
+        }
+        $script:MfaCoveredCache = $set
+    }
+    return $script:MfaCoveredCache.ContainsKey("$Sam".Trim().ToLower())
+}
+
+function ConvertTo-BlInt {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    $n = 0L
+    if ([int64]::TryParse("$Value", [ref]$n)) { return $n }
+    return $null
+}
+
+function ConvertTo-BlSid {
+    param($Bytes)
+    if ($null -eq $Bytes) { return '' }
+    try { return (New-Object System.Security.Principal.SecurityIdentifier(([byte[]]$Bytes), 0)).Value } catch { return '' }
+}
+
+function Resolve-BlSid {
+    param([string]$Sid)
+    try { return (New-Object System.Security.Principal.SecurityIdentifier($Sid)).Translate([System.Security.Principal.NTAccount]).Value }
+    catch { return $Sid }
+}
+
+function Get-BlPath {
+    param([string]$Dn)
+    if ($Server) { return ('LDAP://{0}/{1}' -f $Server, $Dn) }
+    return ('LDAP://{0}' -f $Dn)
+}
+
+function Get-BlBase {
+    <# One object, read with a base-scope search. $null when it is not there. #>
+    param([string]$Dn, [string[]]$Props)
+    $r = @(Invoke-LdapSearch -Root (Get-BlPath $Dn) -Filter '(objectClass=*)' -Props $Props -Scope 'Base')
+    if ($r.Count -eq 0) { return $null }
+    return $r[0]
+}
+
+function Get-BlGroupBySid {
+    param([string]$Sid, [string]$Root)
+    $g = @(Invoke-LdapSearch -Root $Root -Filter (Get-LdapSidFilter $Sid) -Props @('name', 'distinguishedname', 'member'))
+    if ($g.Count -eq 0) { return $null }
+    return $g[0]
+}
+
+function Get-BlGroupUserDns {
+    <# Lower-case DNs of every user in a group, at any nesting depth. #>
+    param($Group, [string]$Root)
+    if ($null -eq $Group) { return @() }
+    $esc = Get-LdapEscapedDn ([string](Get-LdapVal $Group 'distinguishedname'))
+    $f = "(&(objectCategory=person)(objectClass=user)(memberOf:1.2.840.113556.1.4.1941:=$esc))"
+    return @(Invoke-LdapSearch -Root $Root -Filter $f -Props @('distinguishedname') |
+             ForEach-Object { ([string](Get-LdapVal $_ 'distinguishedname')).ToLower() })
+}
+
+function Get-BlAcl {
+    <# The DACL of one object. Only the DACL is requested, so no SACL privilege is needed. #>
+    param([string]$Path)
+    $de = New-Object System.DirectoryServices.DirectoryEntry($Path)
+    try {
+        $de.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
+        $de.RefreshCache([string[]]@('nTSecurityDescriptor'))
+        return @($de.ObjectSecurity.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    }
+    finally { $de.Dispose() }
+}
+
+function Get-BlRiskyAces {
+    <#
+      Allow entries that give control of the object to anyone outside $OkSids.
+      Entries that only apply to child objects (inherit-only) are ignored.
+      Returns a hashtable: principal name -> list of what it can do.
+    #>
+    param([string]$Path, [string[]]$OkSids, [switch]$Replication)
+    $ADR = [System.DirectoryServices.ActiveDirectoryRights]
+    $getAll = [guid]'1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'   # DS-Replication-Get-Changes-All
+    $out = @{}
+    foreach ($ace in @(Get-BlAcl -Path $Path)) {
+        if ("$($ace.AccessControlType)" -ne 'Allow') { continue }
+        if ($ace.PropagationFlags.HasFlag([System.Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        $sid = [string]$ace.IdentityReference.Value
+        if ($OkSids -contains $sid) { continue }
+        $rt = $ace.ActiveDirectoryRights
+        $what = @()
+        if ($rt.HasFlag($ADR::GenericAll)) { $what += 'Full control' }
+        else {
+            if ($rt.HasFlag($ADR::WriteDacl))  { $what += 'Modify permissions' }
+            if ($rt.HasFlag($ADR::WriteOwner)) { $what += 'Take ownership' }
+            if ($rt.HasFlag($ADR::WriteProperty) -and $ace.ObjectType -eq [guid]::Empty) { $what += 'Write all properties' }
+            if ($Replication -and $rt.HasFlag($ADR::ExtendedRight) -and ($ace.ObjectType -eq $getAll -or $ace.ObjectType -eq [guid]::Empty)) {
+                $what += 'Replicating Directory Changes All'
+            }
+        }
+        if ($what.Count -eq 0) { continue }
+        $nm = Resolve-BlSid $sid
+        if (-not $out.ContainsKey($nm)) { $out[$nm] = @() }
+        foreach ($w in $what) { if ($out[$nm] -notcontains $w) { $out[$nm] += $w } }
+    }
+    return $out
+}
+
+function Get-BlOsSupport {
+    <# State: Supported, EndingSoon, Unsupported, or Unknown (not Windows). #>
+    param([string]$Os)
+    $o = "$Os"
+    if ($o -notmatch 'Windows') { return [pscustomobject]@{ State = 'Unknown'; Note = '' } }
+    if ($o -match 'Windows (XP|Vista|7|8|2000)\b|Server 200[038]|Server 2012') {
+        return [pscustomobject]@{ State = 'Unsupported'; Note = 'past end of support' }
+    }
+    if ($o -match 'Windows 10') {
+        if ($o -match 'LTSC') { return [pscustomobject]@{ State = 'Supported'; Note = 'LTSC servicing channel' } }
+        return [pscustomobject]@{ State = 'Unsupported'; Note = 'Windows 10 support ended October 14, 2025 (Extended Security Updates only)' }
+    }
+    if ($o -match 'Server 2016') {
+        if ((Get-Date) -ge [datetime]'2027-01-12') { return [pscustomobject]@{ State = 'Unsupported'; Note = 'extended support ended January 12, 2027' } }
+        return [pscustomobject]@{ State = 'EndingSoon'; Note = 'extended support ends January 12, 2027' }
+    }
+    return [pscustomobject]@{ State = 'Supported'; Note = '' }
+}
+
+function Get-BlWorst {
+    param([string[]]$States)
+    if ($States -contains 'Fail') { return 'Fail' }
+    if ($States -contains 'Warn') { return 'Warn' }
+    if ($States -contains 'Pass') { return 'Pass' }
+    return 'NotChecked'
+}
+
+function Get-BlGpoHits {
+    <#
+      Applying GPO settings whose name matches. When any of them is linked to
+      the Domain Controllers OU, only those are returned - they are what the
+      domain controllers actually get.
+    #>
+    param($Records, [string]$NamePattern, [string]$ContainerPattern = '')
+    $hits = @()
+    foreach ($r in @($Records | Where-Object { $_.Applying })) {
+        foreach ($sx in @($r.Computer)) {
+            if ("$($sx.Name)" -notmatch $NamePattern) { continue }
+            if ($ContainerPattern -and "$($sx.Container)" -notmatch $ContainerPattern) { continue }
+            $v = "$($sx.Value)"
+            if ($v -eq 'true') { $v = 'Enabled' } elseif ($v -eq 'false') { $v = 'Disabled' }
+            $hits += [pscustomobject]@{ Gpo = $r.Gpo.DisplayName; Links = $r.LinkPaths; Value = $v; DcOu = ("$($r.LinkPaths)" -match 'Domain Controllers') }
+        }
+    }
+    $dc = @($hits | Where-Object { $_.DcOu })
+    if ($dc.Count -gt 0) { return $dc }
+    return $hits
+}
+
+function Get-BlDcLiveState {
+    <# Read-only: remote registry values and the Print Spooler service on each DC. #>
+    param($Dcs)
+    $out = @()
+    foreach ($dc in @($Dcs)) {
+        $h = if ($dc.Host) { $dc.Host } else { $dc.Name }
+        Write-Step ("  reading {0}" -f $h)
+        $o = [pscustomobject]@{
+            Name = $dc.Name; Host = $h; Reached = $false; RegOk = $false; Error = ''
+            SmbSign = $null; LdapSign = $null; LdapCbt = $null; LmLevel = $null; NoLmHash = $null
+            SpoolerStatus = ''; SpoolerStart = ''
+        }
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $h)
+            try {
+                $k = $base.OpenSubKey('SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters')
+                if ($k) { $o.SmbSign = $k.GetValue('RequireSecuritySignature'); $k.Close() }
+                $k = $base.OpenSubKey('SYSTEM\CurrentControlSet\Services\NTDS\Parameters')
+                if ($k) { $o.LdapSign = $k.GetValue('LDAPServerIntegrity'); $o.LdapCbt = $k.GetValue('LdapEnforceChannelBinding'); $k.Close() }
+                $k = $base.OpenSubKey('SYSTEM\CurrentControlSet\Control\Lsa')
+                if ($k) { $o.LmLevel = $k.GetValue('LmCompatibilityLevel'); $o.NoLmHash = $k.GetValue('NoLMHash'); $k.Close() }
+            }
+            finally { $base.Close() }
+            $o.Reached = $true
+            $o.RegOk = $true
+        }
+        catch { $o.Error = ('registry: {0}' -f $_.Exception.Message) }
+        try {
+            $svc = Get-Service -ComputerName $h -Name 'Spooler' -ErrorAction Stop
+            $o.SpoolerStatus = "$($svc.Status)"
+            $o.SpoolerStart  = "$(Get-Prop $svc 'StartType')"
+            $o.Reached = $true
+        }
+        catch { $o.Error = (@($o.Error, ('service: {0}' -f $_.Exception.Message)) | Where-Object { $_ }) -join '; ' }
+        $out += $o
+    }
+    return $out
+}
+
+function New-BlResult {
+    param($Check, [string]$Status, [string]$Current, $Objects, [string]$Source, [string]$Note = '')
+    [pscustomobject]@{
+        Id = $Check.Id; Area = $Check.Area; Title = $Check.Title; Sev = $Check.Sev; Csf = $Check.Csf
+        Sp = $Check.Sp; Ffiec = $Check.Ffiec; Cis = $Check.Cis; Expected = $Check.Expected
+        Exec = $Check.Exec; Fix = $Check.Fix; Path = $Check.Path; Linked = $Check.Linked
+        Status = $Status; Current = $Current; Objects = @(@($Objects) | Where-Object { $_ }); Source = $Source; Note = $Note
+    }
+}
+
+function Get-BlRef {
+    <# The '|'-separated reference string the committee review prints for a check. #>
+    param($R)
+    return ('{0} | NIST CSF 2.0 {1} | CRI Profile {1} | NIST SP 800-53 Rev 5 {2} | CIS Controls v8 {3}' -f $R.Ffiec, $R.Csf, $R.Sp, $R.Cis)
+}
+
+function Get-BlStatusText {
+    param([string]$Status)
+    switch ($Status) {
+        'Pass'       { return 'Pass' }
+        'Warn'       { return 'Needs attention' }
+        'Fail'       { return 'Fail' }
+        'Info'       { return 'Informational' }
+        'NotChecked' { return 'Not checked' }
+        default      { return $Status }
+    }
+}
+
+function Get-BlScoreColor {
+    <# Colour for a score: the detailed report and the committee review name their colours differently. #>
+    param($Score, [switch]$Committee)
+    if ($null -eq $Score) { return 'var(--mut)' }
+    if ($Score -ge 85) { return 'var(--ok)' }
+    if ($Score -ge 70) { if ($Committee) { return 'var(--med)' } else { return 'var(--warn)' } }
+    if ($Committee) { return 'var(--hi)' } else { return 'var(--bad)' }
+}
+
+function Get-BlScore {
+    <# Weighted score: High 3, Medium 2, Low 1. Pass counts fully, Warn half, Fail nothing. #>
+    param($Results)
+    $w = @{ 'High' = 3; 'Medium' = 2; 'Low' = 1 }
+    $got = 0.0; $max = 0.0; $n = 0; $pass = 0; $warn = 0; $fail = 0
+    foreach ($r in @($Results)) {
+        if (@('Pass', 'Warn', 'Fail') -notcontains $r.Status) { continue }
+        $wt = [double]$w[$r.Sev]
+        $max += $wt; $n++
+        switch ($r.Status) {
+            'Pass' { $got += $wt; $pass++ }
+            'Warn' { $got += $wt / 2; $warn++ }
+            'Fail' { $fail++ }
+        }
+    }
+    [pscustomobject]@{
+        Score = $(if ($max -gt 0) { [int][math]::Round(100 * $got / $max) } else { $null })
+        Scored = $n; Passed = $pass; Warned = $warn; Failed = $fail
+    }
+}
+
+function Initialize-BlContext {
+    <# The baseline reads over LDAP whichever route the rest of the report used. #>
+    $have = Get-Variable -Name 'LdapRoot' -Scope Script -ErrorAction SilentlyContinue
+    if (-not $have -or -not $script:LdapRoot) {
+        if (-not (Initialize-LdapContext -PreferredServer $Server)) { return $false }
+    }
+    $script:BlConfigDn = ''
+    try {
+        $rd = New-Object System.DirectoryServices.DirectoryEntry($(if ($Server) { "LDAP://$Server/RootDSE" } else { 'LDAP://RootDSE' }))
+        $script:BlConfigDn = [string]$rd.Properties['configurationNamingContext'].Value
+        $rd.Dispose()
+    }
+    catch { $script:BlConfigDn = '' }
+    return $true
+}
+
+function Invoke-AdBaseline {
+    param($Records, $Psos, $Cleanup, $Focus, [int]$ActiveDays, [int]$StaleDays, [switch]$ScanDcs)
+
+    $now  = Get-Date
+    $dsid = $script:DomainSid
+    $rsid = $script:RootSid
+
+    $byId = @{}
+    $res  = [ordered]@{}
+    foreach ($c in $script:BaselineChecks) {
+        $byId[$c.Id] = $c
+        $res[$c.Id]  = New-BlResult $c 'NotChecked' 'Not checked' @() '' ''
+    }
+    $set = {
+        param([string]$Id, [string]$Status, [string]$Current, $Objects = @(), [string]$Source = 'Directory', [string]$Note = '')
+        $res[$Id] = New-BlResult $byId[$Id] $Status $Current $Objects $Source $Note
+    }
+    $miss = {
+        param([string]$Id, $Err)
+        $res[$Id] = New-BlResult $byId[$Id] 'NotChecked' ('Could not be checked: ' + $Err.Exception.Message) @() '' ''
+        Write-Warn ("Baseline check {0} could not be completed: {1}" -f $Id, $Err.Exception.Message)
+    }
+
+    # ------------------------------------------------------- read the data --
+    $dom = Get-BlBase -Dn $script:DomainDn -Props @('minpwdlength', 'maxpwdage', 'pwdhistorylength', 'pwdproperties',
+            'lockoutthreshold', 'ms-ds-machineaccountquota', 'msds-behavior-version')
+
+    $users = New-Object System.Collections.Generic.List[object]
+    $uprops = @('samaccountname', 'name', 'distinguishedname', 'useraccountcontrol', 'admincount',
+                'serviceprincipalname', 'sidhistory', 'pwdlastset', 'objectsid')
+    foreach ($r in (Invoke-LdapSearch -Root $script:LdapRoot -Filter '(&(objectCategory=person)(objectClass=user))' -Props $uprops)) {
+        $uac = [int](ConvertTo-BlInt (Get-LdapVal $r 'useraccountcontrol'))
+        $sid = ConvertTo-BlSid (Get-LdapVal $r 'objectsid')
+        $dn  = [string](Get-LdapVal $r 'distinguishedname')
+        $users.Add([pscustomobject]@{
+            Sam = [string](Get-LdapVal $r 'samaccountname'); Name = [string](Get-LdapVal $r 'name')
+            Dn = $dn; DnL = $dn.ToLower(); Uac = $uac; Enabled = (($uac -band 0x2) -eq 0)
+            AdminCount = [int](ConvertTo-BlInt (Get-LdapVal $r 'admincount'))
+            Spns = @(Get-LdapVals $r 'serviceprincipalname').Count
+            SidHistory = (@(Get-LdapVals $r 'sidhistory').Count -gt 0)
+            PwdLastSet = (ConvertFrom-AdFileTime (Get-LdapVal $r 'pwdlastset'))
+            Rid = $(if ($sid) { ($sid -split '-')[-1] } else { '' })
+        })
+    }
+    $users = $users.ToArray()
+    $enUsers = @($users | Where-Object { $_.Enabled })
+
+    $comps = New-Object System.Collections.Generic.List[object]
+    $cprops = @('name', 'dnshostname', 'distinguishedname', 'useraccountcontrol', 'operatingsystem', 'lastlogontimestamp',
+                'primarygroupid', 'sidhistory', 'ms-mcs-admpwdexpirationtime', 'mslaps-passwordexpirationtime')
+    $activeCut = $now.AddDays(-$ActiveDays)
+    foreach ($r in (Invoke-LdapSearch -Root $script:LdapRoot -Filter '(objectCategory=computer)' -Props $cprops)) {
+        $uac = [int](ConvertTo-BlInt (Get-LdapVal $r 'useraccountcontrol'))
+        $pg  = [int](ConvertTo-BlInt (Get-LdapVal $r 'primarygroupid'))
+        $ll  = ConvertFrom-AdFileTime (Get-LdapVal $r 'lastlogontimestamp')
+        $en  = (($uac -band 0x2) -eq 0)
+        $comps.Add([pscustomobject]@{
+            Name = [string](Get-LdapVal $r 'name'); Host = [string](Get-LdapVal $r 'dnshostname')
+            Uac = $uac; Enabled = $en; Os = [string](Get-LdapVal $r 'operatingsystem')
+            IsDc = ((($uac -band 0x2000) -ne 0) -or (($uac -band 0x4000000) -ne 0) -or $pg -eq 516 -or $pg -eq 521)
+            Active = ($en -and $null -ne $ll -and $ll -ge $activeCut)
+            Laps = (($null -ne (Get-LdapVal $r 'ms-mcs-admpwdexpirationtime')) -or ($null -ne (Get-LdapVal $r 'mslaps-passwordexpirationtime')))
+            SidHistory = (@(Get-LdapVals $r 'sidhistory').Count -gt 0)
+        })
+    }
+    $comps = $comps.ToArray()
+    $dcs = @($comps | Where-Object { $_.IsDc })
+
+    # privileged users: effective members of the four administrative groups
+    $privDn = @{}
+    $schemaGrp = $null
+    foreach ($g in @(
+        [pscustomobject]@{ Label = 'Administrators';    Sid = 'S-1-5-32-544'; Root = $script:LdapRoot }
+        [pscustomobject]@{ Label = 'Domain Admins';     Sid = "$dsid-512";    Root = $script:LdapRoot }
+        [pscustomobject]@{ Label = 'Enterprise Admins'; Sid = "$rsid-519";    Root = $script:LdapRootRoot }
+        [pscustomobject]@{ Label = 'Schema Admins';     Sid = "$rsid-518";    Root = $script:LdapRootRoot }
+    )) {
+        $grp = $null
+        try { $grp = Get-BlGroupBySid $g.Sid $g.Root } catch { }
+        if ($g.Label -eq 'Schema Admins') { $schemaGrp = $grp }
+        foreach ($dn in @(Get-BlGroupUserDns $grp $g.Root)) {
+            if (-not $privDn.ContainsKey($dn)) { $privDn[$dn] = @() }
+            if ($privDn[$dn] -notcontains $g.Label) { $privDn[$dn] += $g.Label }
+        }
+    }
+    $privUsers = @($enUsers | Where-Object { $privDn.ContainsKey($_.DnL) })
+
+    # every group AdminSDHolder protects - for the adminCount check
+    $protDn = @{}
+    foreach ($k in $privDn.Keys) { $protDn[$k] = $true }
+    $opGroups = @()
+    foreach ($p in @(
+        [pscustomobject]@{ Sid = 'S-1-5-32-548'; Root = $script:LdapRoot;     Op = $true }    # Account Operators
+        [pscustomobject]@{ Sid = 'S-1-5-32-549'; Root = $script:LdapRoot;     Op = $true }    # Server Operators
+        [pscustomobject]@{ Sid = 'S-1-5-32-550'; Root = $script:LdapRoot;     Op = $true }    # Print Operators
+        [pscustomobject]@{ Sid = 'S-1-5-32-551'; Root = $script:LdapRoot;     Op = $true }    # Backup Operators
+        [pscustomobject]@{ Sid = 'S-1-5-32-552'; Root = $script:LdapRoot;     Op = $false }   # Replicator
+        [pscustomobject]@{ Sid = "$dsid-516";    Root = $script:LdapRoot;     Op = $false }   # Domain Controllers
+        [pscustomobject]@{ Sid = "$dsid-521";    Root = $script:LdapRoot;     Op = $false }   # Read-only Domain Controllers
+        [pscustomobject]@{ Sid = "$dsid-526";    Root = $script:LdapRoot;     Op = $false }   # Key Admins
+        [pscustomobject]@{ Sid = "$rsid-527";    Root = $script:LdapRootRoot; Op = $false }   # Enterprise Key Admins
+    )) {
+        $grp = $null
+        try { $grp = Get-BlGroupBySid $p.Sid $p.Root } catch { }
+        if ($null -eq $grp) { continue }
+        foreach ($dn in @(Get-BlGroupUserDns $grp $p.Root)) { $protDn[$dn] = $true }
+        if ($p.Op) { $opGroups += $grp }
+    }
+    try {
+        $dnsAdm = @(Invoke-LdapSearch -Root $script:LdapRoot -Filter '(&(objectClass=group)(sAMAccountName=DnsAdmins))' -Props @('name', 'distinguishedname', 'member'))
+        if ($dnsAdm.Count -gt 0) { $opGroups += $dnsAdm[0] }
+    }
+    catch { }
+
+    $protectedUsers = @{}
+    try {
+        $pu = Get-BlGroupBySid "$dsid-525" $script:LdapRoot
+        foreach ($dn in @(Get-BlGroupUserDns $pu $script:LdapRoot)) { $protectedUsers[$dn] = $true }
+    }
+    catch { }
+
+    # ------------------------------------------- authentication and passwords --
+    if ($null -ne $dom) {
+        try {
+            $min = [int](ConvertTo-BlInt (Get-LdapVal $dom 'minpwdlength'))
+            $st = if ($min -ge $script:BaselineMinPwdLength) { 'Pass' } elseif ($min -ge $script:BaselineMinPwdLengthFloor) { 'Warn' } else { 'Fail' }
+            & $set 'AD-01' $st ('{0} characters (domain password policy)' -f $min) @() 'Directory' $(if ($st -eq 'Warn') { 'NIST SP 800-63B accepts 8 characters where MFA is in use; 15 where the password is the only factor.' } else { '' })
+        }
+        catch { & $miss 'AD-01' $_ }
+
+        try {
+            $mx = ConvertTo-BlInt (Get-LdapVal $dom 'maxpwdage')
+            $never = ($null -eq $mx -or $mx -eq 0 -or $mx -eq [int64]::MinValue)
+            $mfa = Get-MfaAttestationText
+            if ($never) {
+                if ($script:MfaAttestation['Attested']) { & $set 'AD-02' 'Pass' ('Passwords never expire; MFA {0}' -f $mfa) @() 'Directory + management attestation' }
+                else { & $set 'AD-02' 'Warn' 'Passwords never expire, and MFA has not been attested' @() 'Directory' 'Never-expiring passwords meet the standard once management attests that MFA covers the accounts.' }
+            }
+            else {
+                $days = [int][math]::Floor([math]::Abs([double]$mx) / 864000000000)
+                if ($days -ge $script:BaselineMaxPwdAgeDays) { & $set 'AD-02' 'Pass' ('{0} days (domain password policy)' -f $days) }
+                else { & $set 'AD-02' 'Info' ('{0} days - more frequent than the standard requires' -f $days) @() 'Directory' 'NIST SP 800-63B advises against forced periodic password changes. Not a shortfall.' }
+            }
+        }
+        catch { & $miss 'AD-02' $_ }
+
+        try {
+            $hist = [int](ConvertTo-BlInt (Get-LdapVal $dom 'pwdhistorylength'))
+            $st = if ($hist -ge $script:BaselinePwdHistory) { 'Pass' } elseif ($hist -ge 1) { 'Warn' } else { 'Fail' }
+            & $set 'AD-03' $st ('{0} passwords remembered' -f $hist)
+        }
+        catch { & $miss 'AD-03' $_ }
+
+        try {
+            $lt = [int](ConvertTo-BlInt (Get-LdapVal $dom 'lockoutthreshold'))
+            if ($lt -le 0) { & $set 'AD-04' 'Fail' '0 - account lockout is disabled' }
+            elseif ($lt -le $script:BaselineLockoutMax) { & $set 'AD-04' 'Pass' ('{0} invalid attempts' -f $lt) }
+            elseif ($lt -le 100) { & $set 'AD-04' 'Warn' ('{0} invalid attempts' -f $lt) }
+            else { & $set 'AD-04' 'Fail' ('{0} invalid attempts' -f $lt) }
+        }
+        catch { & $miss 'AD-04' $_ }
+
+        try {
+            $pp = [int](ConvertTo-BlInt (Get-LdapVal $dom 'pwdproperties'))
+            $domRev = (($pp -band 16) -ne 0)
+            $revAcc = @($enUsers | Where-Object { ($_.Uac -band 0x80) -ne 0 })
+            $cur = @()
+            $cur += $(if ($domRev) { 'Enabled in the domain password policy' } else { 'Disabled in the domain password policy' })
+            $cur += ('{0} enabled account(s) allow it' -f $revAcc.Count)
+            & $set 'AD-05' $(if ($domRev -or $revAcc.Count -gt 0) { 'Fail' } else { 'Pass' }) ($cur -join '; ') @($revAcc | ForEach-Object { $_.Sam })
+        }
+        catch { & $miss 'AD-05' $_ }
+    }
+
+    if ($script:MfaAttestation['Attested']) { & $set 'AD-06' 'Pass' (Get-MfaAttestationText) @() 'Management attestation' }
+    else { & $set 'AD-06' 'Warn' 'Not attested. MFA is enforced outside Active Directory, so it must be confirmed by management.' @() 'Management attestation' 'Record the attestation in $script:MfaAttestation at the top of the script.' }
+
+    try {
+        if ($privUsers.Count -eq 0) { & $set 'AD-07' 'Info' 'No enabled privileged user accounts were found' }
+        else {
+            $psoMap = Get-ServiceAccountPsoMap -Server $Server -Psos $Psos
+            $short = @()
+            foreach ($u in $privUsers) {
+                $k = $u.Sam.ToLower()
+                $len = 0
+                if ($psoMap.ContainsKey($k)) { [void][int]::TryParse("$($psoMap[$k].MinLength)", [ref]$len) }
+                if ($len -lt $script:BaselineAdminPwdLength) {
+                    $short += $(if ($psoMap.ContainsKey($k)) { ('{0} - PSO {1}: {2} characters' -f $u.Sam, $psoMap[$k].Name, $len) } else { ('{0} - domain policy only' -f $u.Sam) })
+                }
+            }
+            & $set 'AD-07' $(if ($short.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} of {1} privileged account(s) covered' -f ($privUsers.Count - $short.Count), $privUsers.Count) $short
+        }
+    }
+    catch { & $miss 'AD-07' $_ }
+
+    # ------------------------------------------------------- account hygiene --
+    try {
+        $x = @($enUsers | Where-Object { ($_.Uac -band 0x20) -ne 0 })
+        & $set 'AD-08' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} enabled account(s)' -f $x.Count) @($x | ForEach-Object { $_.Sam })
+    }
+    catch { & $miss 'AD-08' $_ }
+    try {
+        $x = @($enUsers | Where-Object { ($_.Uac -band 0x400000) -ne 0 })
+        & $set 'AD-09' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} enabled account(s) without pre-authentication' -f $x.Count) @($x | ForEach-Object { $_.Sam })
+    }
+    catch { & $miss 'AD-09' $_ }
+    try {
+        $x = @($enUsers | Where-Object { ($_.Uac -band 0x200000) -ne 0 })
+        & $set 'AD-10' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} enabled account(s)' -f $x.Count) @($x | ForEach-Object { $_.Sam })
+    }
+    catch { & $miss 'AD-10' $_ }
+    try {
+        $kt = @($users | Where-Object { $_.Rid -eq '502' }) | Select-Object -First 1
+        if ($null -eq $kt) { & $set 'AD-11' 'NotChecked' 'The krbtgt account was not found' }
+        elseif ($null -eq $kt.PwdLastSet) { & $set 'AD-11' 'Fail' 'Password last set date is not recorded' }
+        else {
+            $age = [int]($now - [datetime]$kt.PwdLastSet).TotalDays
+            $st = if ($age -le $script:BaselineKrbtgtMaxDays) { 'Pass' } elseif ($age -le 365) { 'Warn' } else { 'Fail' }
+            & $set 'AD-11' $st ('Changed {0} days ago ({1})' -f $age, ([datetime]$kt.PwdLastSet).ToString('yyyy-MM-dd'))
+        }
+    }
+    catch { & $miss 'AD-11' $_ }
+    try {
+        $gu = @($users | Where-Object { $_.Rid -eq '501' }) | Select-Object -First 1
+        if ($null -eq $gu) { & $set 'AD-12' 'Pass' 'No Guest account found' }
+        else { & $set 'AD-12' $(if ($gu.Enabled) { 'Fail' } else { 'Pass' }) $(if ($gu.Enabled) { ('{0} is enabled' -f $gu.Sam) } else { ('{0} is disabled' -f $gu.Sam) }) }
+    }
+    catch { & $miss 'AD-12' $_ }
+    if ($Cleanup -and $Cleanup.Checked) {
+        $n = @($Cleanup.StaleUsers).Count
+        & $set 'AD-13' $(if ($n -eq 0) { 'Pass' } else { 'Fail' }) ('{0} enabled account(s) unused for {1}+ days' -f $n, $StaleDays) @($Cleanup.StaleUsers | ForEach-Object { '{0} - {1} days idle' -f $_.Sam, $_.DaysIdle }) 'Directory (cleanup scan)'
+    }
+
+    # ----------------------------------------------------- privileged access --
+    try {
+        $x = @($privUsers | Where-Object { $_.Spns -gt 0 })
+        & $set 'AD-14' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} privileged account(s) with a service principal name' -f $x.Count) @($x | ForEach-Object { '{0} - {1}' -f $_.Sam, (@($privDn[$_.DnL]) -join ', ') })
+    }
+    catch { & $miss 'AD-14' $_ }
+    try {
+        $x = @($privUsers | Where-Object { -not $protectedUsers.ContainsKey($_.DnL) -and (($_.Uac -band 0x100000) -eq 0) })
+        if ($privUsers.Count -eq 0) { & $set 'AD-15' 'Info' 'No enabled privileged user accounts were found' }
+        else { & $set 'AD-15' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} of {1} privileged account(s) protected' -f ($privUsers.Count - $x.Count), $privUsers.Count) @($x | ForEach-Object { $_.Sam }) }
+    }
+    catch { & $miss 'AD-15' $_ }
+    try {
+        if ($null -eq $schemaGrp) { & $set 'AD-16' 'NotChecked' 'Schema Admins could not be read' }
+        else {
+            $mem = @(Get-LdapVals $schemaGrp 'member' | ForEach-Object { Get-DnLeaf $_ })
+            & $set 'AD-16' $(if ($mem.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} member(s)' -f $mem.Count) $mem
+        }
+    }
+    catch { & $miss 'AD-16' $_ }
+    try {
+        $x = @()
+        foreach ($g in $opGroups) {
+            $gn = [string](Get-LdapVal $g 'name')
+            foreach ($m in @(Get-LdapVals $g 'member')) { $x += ('{0} - {1}' -f $gn, (Get-DnLeaf $m)) }
+        }
+        & $set 'AD-17' $(if ($x.Count -eq 0) { 'Pass' } else { 'Warn' }) ('{0} membership(s) to review' -f $x.Count) $x
+    }
+    catch { & $miss 'AD-17' $_ }
+    try {
+        $x = @($enUsers | Where-Object { $_.AdminCount -eq 1 -and -not $protDn.ContainsKey($_.DnL) -and $_.Rid -ne '500' -and $_.Rid -ne '502' })
+        & $set 'AD-18' $(if ($x.Count -eq 0) { 'Pass' } else { 'Warn' }) ('{0} enabled account(s)' -f $x.Count) @($x | ForEach-Object { $_.Sam })
+    }
+    catch { & $miss 'AD-18' $_ }
+    try {
+        $x = @($users | Where-Object { $_.SidHistory } | ForEach-Object { '{0} (user)' -f $_.Sam })
+        $x += @($comps | Where-Object { $_.SidHistory } | ForEach-Object { '{0} (computer)' -f $_.Name })
+        $x += @(Invoke-LdapSearch -Root $script:LdapRoot -Filter '(&(objectClass=group)(sIDHistory=*))' -Props @('name') | ForEach-Object { '{0} (group)' -f (Get-LdapVal $_ 'name') })
+        & $set 'AD-19' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} object(s) with SID history' -f $x.Count) $x
+    }
+    catch { & $miss 'AD-19' $_ }
+    try {
+        $x = @($enUsers | Where-Object { ($_.Uac -band 0x80000) -ne 0 } | ForEach-Object { '{0} (user)' -f $_.Sam })
+        $x += @($comps | Where-Object { $_.Enabled -and -not $_.IsDc -and (($_.Uac -band 0x80000) -ne 0) } | ForEach-Object { '{0} (computer)' -f $_.Name })
+        & $set 'AD-20' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} account(s) other than domain controllers' -f $x.Count) $x
+    }
+    catch { & $miss 'AD-20' $_ }
+    try {
+        $ok = @('S-1-5-18', 'S-1-5-9', 'S-1-5-32-544', "$dsid-512", "$dsid-516", "$dsid-521", "$rsid-519", "$rsid-498")
+        $bad = Get-BlRiskyAces -Path (Get-BlPath $script:DomainDn) -OkSids $ok -Replication
+        $x = @($bad.Keys | Sort-Object | ForEach-Object { '{0} - {1}' -f $_, (@($bad[$_]) -join ', ') })
+        $sync = @($bad.Keys | Where-Object { $_ -match 'MSOL_|AAD_|Sync' })
+        $st = if ($x.Count -eq 0) { 'Pass' } elseif ($sync.Count -eq $bad.Keys.Count) { 'Warn' } else { 'Fail' }
+        & $set 'AD-21' $st $(if ($x.Count -eq 0) { 'Only the default principals' } else { ('{0} additional principal(s)' -f $x.Count) }) $x 'Directory (domain root permissions)' $(if ($sync.Count -gt 0) { 'Entries that look like a Microsoft Entra Connect sync account are expected if that account is current.' } else { '' })
+    }
+    catch { & $miss 'AD-21' $_ }
+    try {
+        $ok = @('S-1-5-18', 'S-1-5-32-544', "$dsid-512", "$rsid-519")
+        $bad = Get-BlRiskyAces -Path (Get-BlPath ('CN=AdminSDHolder,CN=System,{0}' -f $script:DomainDn)) -OkSids $ok
+        $x = @($bad.Keys | Sort-Object | ForEach-Object { '{0} - {1}' -f $_, (@($bad[$_]) -join ', ') })
+        & $set 'AD-22' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) $(if ($x.Count -eq 0) { 'Only the default principals' } else { ('{0} additional principal(s)' -f $x.Count) }) $x 'Directory (AdminSDHolder permissions)'
+    }
+    catch { & $miss 'AD-22' $_ }
+    try {
+        $okEd = @('domain admins', 'enterprise admins', 'system')
+        $x = @(); $wide = $false
+        foreach ($r in @($Records)) {
+            foreach ($e in @($r.Scope.Editors)) {
+                $leaf = Get-PrincipalLeaf $e
+                if (-not $leaf -or $okEd -contains $leaf) { continue }
+                if ($script:CatchAllPrincipals -contains $leaf) { $wide = $true }
+                $x += ('{0} - {1}' -f $r.Gpo.DisplayName, $e)
+            }
+        }
+        $st = if ($x.Count -eq 0) { 'Pass' } elseif ($wide) { 'Fail' } else { 'Warn' }
+        & $set 'AD-23' $st ('{0} additional edit permission(s)' -f $x.Count) $x 'Group Policy permissions'
+    }
+    catch { & $miss 'AD-23' $_ }
+    try {
+        $x = @($users | Where-Object { -not $_.Enabled -and $privDn.ContainsKey($_.DnL) })
+        & $set 'AD-24' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) ('{0} disabled account(s) in privileged groups' -f $x.Count) @($x | ForEach-Object { '{0} - {1}' -f $_.Sam, (@($privDn[$_.DnL]) -join ', ') })
+    }
+    catch { & $miss 'AD-24' $_ }
+
+    # ----------------------------------------------- directory configuration --
+    $flName = @{ 0 = '2000'; 1 = '2003 interim'; 2 = '2003'; 3 = '2008'; 4 = '2008 R2'; 5 = '2012'; 6 = '2012 R2'; 7 = '2016'; 10 = '2025' }
+    try {
+        if ($null -eq $dom) { throw 'The domain object could not be read.' }
+        $dfl = [int](ConvertTo-BlInt (Get-LdapVal $dom 'msds-behavior-version'))
+        $ffl = $dfl
+        if ($script:BlConfigDn) {
+            $pt = Get-BlBase -Dn ('CN=Partitions,{0}' -f $script:BlConfigDn) -Props @('msds-behavior-version')
+            if ($pt) { $ffl = [int](ConvertTo-BlInt (Get-LdapVal $pt 'msds-behavior-version')) }
+        }
+        $lo = [math]::Min($dfl, $ffl)
+        $st = if ($lo -ge 7) { 'Pass' } elseif ($lo -ge 5) { 'Warn' } else { 'Fail' }
+        $nm = { param($v) if ($flName.ContainsKey($v)) { 'Windows Server ' + $flName[$v] } else { "level $v" } }
+        & $set 'AD-25' $st ('Domain: {0}; forest: {1}' -f (& $nm $dfl), (& $nm $ffl))
+    }
+    catch { & $miss 'AD-25' $_ }
+    try {
+        if ($null -eq $dom) { throw 'The domain object could not be read.' }
+        $q = ConvertTo-BlInt (Get-LdapVal $dom 'ms-ds-machineaccountquota')
+        if ($null -eq $q) { $q = 10 }
+        & $set 'AD-26' $(if ($q -eq 0) { 'Pass' } else { 'Fail' }) ('{0} computer(s) per user' -f $q)
+    }
+    catch { & $miss 'AD-26' $_ }
+    try {
+        $g = Get-BlGroupBySid 'S-1-5-32-554' $script:LdapRoot
+        if ($null -eq $g) { & $set 'AD-27' 'NotChecked' 'The group could not be read' }
+        else {
+            $mem = @(Get-LdapVals $g 'member')
+            $bad = @()
+            if (@($mem | Where-Object { $_ -match '^CN=S-1-1-0,' }).Count -gt 0) { $bad += 'Everyone' }
+            if (@($mem | Where-Object { $_ -match '^CN=S-1-5-7,' }).Count -gt 0) { $bad += 'Anonymous Logon' }
+            $au = (@($mem | Where-Object { $_ -match '^CN=S-1-5-11,' }).Count -gt 0)
+            if ($bad.Count -gt 0) { & $set 'AD-27' 'Fail' ('Contains {0}' -f ($bad -join ' and ')) $bad }
+            else { & $set 'AD-27' 'Pass' $(if ($au) { 'Authenticated Users only (the Windows default)' } else { 'Neither Everyone nor Anonymous Logon' }) }
+        }
+    }
+    catch { & $miss 'AD-27' $_ }
+    if ($script:BlConfigDn) {
+        try {
+            $rb = Get-BlBase -Dn ('CN=Recycle Bin Feature,CN=Optional Features,CN=Directory Service,CN=Windows NT,CN=Services,{0}' -f $script:BlConfigDn) -Props @('msds-enabledfeaturebl')
+            if ($null -eq $rb) { & $set 'AD-28' 'Fail' 'Not available - the forest predates the Recycle Bin feature' }
+            else {
+                $on = (@(Get-LdapVals $rb 'msds-enabledfeaturebl').Count -gt 0)
+                & $set 'AD-28' $(if ($on) { 'Pass' } else { 'Fail' }) $(if ($on) { 'Enabled' } else { 'Not enabled' })
+            }
+        }
+        catch { & $miss 'AD-28' $_ }
+        try {
+            $ds = Get-BlBase -Dn ('CN=Directory Service,CN=Windows NT,CN=Services,{0}' -f $script:BlConfigDn) -Props @('tombstonelifetime')
+            $tl = ConvertTo-BlInt (Get-LdapVal $ds 'tombstonelifetime')
+            $txt = if ($null -eq $tl) { '60 days (not set - the default for forests created before Windows Server 2003 SP1)' } else { ('{0} days' -f $tl) }
+            if ($null -eq $tl) { $tl = 60 }
+            & $set 'AD-29' $(if ($tl -ge 180) { 'Pass' } else { 'Warn' }) $txt
+        }
+        catch { & $miss 'AD-29' $_ }
+    }
+    try {
+        $tr = @(Invoke-LdapSearch -Root (Get-BlPath ('CN=System,{0}' -f $script:DomainDn)) -Filter '(objectClass=trustedDomain)' -Props @('name', 'trustattributes', 'trustdirection', 'trusttype'))
+        $dirName = @{ 1 = 'inbound'; 2 = 'outbound'; 3 = 'two-way' }
+        $x = @(); $all = @()
+        foreach ($t in $tr) {
+            $nm = [string](Get-LdapVal $t 'name')
+            $ta = [int](ConvertTo-BlInt (Get-LdapVal $t 'trustattributes'))
+            $td = [int](ConvertTo-BlInt (Get-LdapVal $t 'trustdirection'))
+            $tt = [int](ConvertTo-BlInt (Get-LdapVal $t 'trusttype'))
+            $dTxt = if ($dirName.ContainsKey($td)) { $dirName[$td] } else { "direction $td" }
+            if (($ta -band 0x20) -ne 0 -or $tt -eq 3) { continue }   # inside this forest, or a Kerberos realm
+            $all += $nm
+            if (($td -band 2) -eq 0) { continue }                    # SID filtering protects the trusting side
+            if (($ta -band 0x8) -ne 0) {
+                if (($ta -band 0x40) -ne 0) { $x += ('{0} - forest trust, {1}: SID history enabled' -f $nm, $dTxt) }
+            }
+            elseif (($ta -band 0x4) -eq 0) { $x += ('{0} - external trust, {1}: SID filtering (quarantine) off' -f $nm, $dTxt) }
+        }
+        $cur = if ($all.Count -eq 0) { 'No external or forest trusts' } else { ('{0} external or forest trust(s): {1}' -f $all.Count, ($all -join ', ')) }
+        & $set 'AD-30' $(if ($x.Count -eq 0) { 'Pass' } else { 'Fail' }) $cur $x
+    }
+    catch { & $miss 'AD-30' $_ }
+    try {
+        $win = @($comps | Where-Object { $_.Active -and -not $_.IsDc -and $_.Os -match 'Windows' })
+        if ($win.Count -eq 0) { & $set 'AD-31' 'Info' ('No active Windows computers (signed in within {0} days) other than domain controllers' -f $ActiveDays) }
+        else {
+            $no = @($win | Where-Object { -not $_.Laps })
+            $pct = [int][math]::Floor(100 * ($win.Count - $no.Count) / $win.Count)
+            $st = if ($pct -ge $script:BaselineLapsPassPct) { 'Pass' } elseif ($pct -ge $script:BaselineLapsWarnPct) { 'Warn' } else { 'Fail' }
+            & $set 'AD-31' $st ('{0}% - {1} of {2} active Windows computers' -f $pct, ($win.Count - $no.Count), $win.Count) @($no | ForEach-Object { '{0} - {1}' -f $_.Name, $_.Os })
+        }
+    }
+    catch { & $miss 'AD-31' $_ }
+
+    # ------------------------------------------ domain controller hardening --
+    $live = @()
+    if ($ScanDcs -and $dcs.Count -gt 0) {
+        Write-Step ('Reading security settings from {0} domain controller(s)' -f $dcs.Count)
+        $live = @(Get-BlDcLiveState -Dcs $dcs)
+    }
+    $reached = @($live | Where-Object { $_.Reached })
+
+    $dcChecks = @(
+        @{ Id = 'AD-32'; Pattern = 'Microsoft network server: Digitally sign communications \(always\)|LanmanServer\\Parameters\\RequireSecuritySignature'; Container = ''
+           Gpo  = { param($v) if ($v -match '(?i)^\s*(true|enabled|1)\s*$') { 'Pass' } else { 'Fail' } }
+           Live = { param($d) if (-not $d.RegOk) { return $null }
+                    [pscustomobject]@{ S = $(if ([int]$d.SmbSign -eq 1) { 'Pass' } else { 'Fail' }); T = ('RequireSecuritySignature = {0}' -f $(if ($null -eq $d.SmbSign) { 'not set' } else { $d.SmbSign })) } }
+           Missing = 'Fail'; MissingText = 'No applying GPO requires SMB signing' }
+        @{ Id = 'AD-33'; Pattern = 'LDAP server signing requirements|NTDS\\Parameters\\LDAPServerIntegrity'; Container = ''
+           Gpo  = { param($v) if ($v -match '(?i)require|^\s*2\s*$') { 'Pass' } else { 'Fail' } }
+           Live = { param($d) if (-not $d.RegOk) { return $null }
+                    [pscustomobject]@{ S = $(if ([int]$d.LdapSign -eq 2) { 'Pass' } else { 'Fail' }); T = ('LDAPServerIntegrity = {0}' -f $(if ($null -eq $d.LdapSign) { 'not set (1, signing not required)' } else { $d.LdapSign })) } }
+           Missing = 'Fail'; MissingText = 'No applying GPO requires LDAP signing' }
+        @{ Id = 'AD-34'; Pattern = 'channel binding token requirements|NTDS\\Parameters\\LdapEnforceChannelBinding'; Container = ''
+           Gpo  = { param($v) if ($v -match '(?i)always|^\s*2\s*$') { 'Pass' } elseif ($v -match '(?i)when supported|^\s*1\s*$') { 'Warn' } else { 'Fail' } }
+           Live = { param($d) if (-not $d.RegOk) { return $null }
+                    $n = [int]$d.LdapCbt
+                    [pscustomobject]@{ S = $(if ($n -eq 2) { 'Pass' } elseif ($n -eq 1) { 'Warn' } else { 'Fail' }); T = ('LdapEnforceChannelBinding = {0}' -f $(if ($null -eq $d.LdapCbt) { 'not set (0, never)' } else { $d.LdapCbt })) } }
+           Missing = 'Fail'; MissingText = 'No applying GPO sets LDAP channel binding' }
+        @{ Id = 'AD-35'; Pattern = 'LAN Manager authentication level|Lsa\\LmCompatibilityLevel'; Container = ''
+           Gpo  = { param($v) if ($v -match '(?i)refuse LM\s*(&|and)\s*NTLM|^\s*5\s*$') { 'Pass' } elseif ($v -match '(?i)refuse LM|NTLMv2 response only|^\s*[34]\s*$') { 'Warn' } else { 'Fail' } }
+           Live = { param($d) if (-not $d.RegOk) { return $null }
+                    $n = if ($null -eq $d.LmLevel) { 3 } else { [int]$d.LmLevel }
+                    [pscustomobject]@{ S = $(if ($n -ge 5) { 'Pass' } elseif ($n -ge 3) { 'Warn' } else { 'Fail' }); T = ('LmCompatibilityLevel = {0}' -f $(if ($null -eq $d.LmLevel) { 'not set (3)' } else { $d.LmLevel })) } }
+           Missing = 'Warn'; MissingText = 'Not set by any applying GPO - the Windows default sends NTLMv2 but still accepts LM and NTLM' }
+        @{ Id = 'AD-36'; Pattern = 'Do not store LAN Manager hash|Lsa\\NoLMHash'; Container = ''
+           Gpo  = { param($v) if ($v -match '(?i)^\s*(true|enabled|1)\s*$') { 'Pass' } else { 'Fail' } }
+           Live = { param($d) if (-not $d.RegOk) { return $null }
+                    [pscustomobject]@{ S = $(if ($null -eq $d.NoLmHash -or [int]$d.NoLmHash -eq 1) { 'Pass' } else { 'Fail' }); T = ('NoLMHash = {0}' -f $(if ($null -eq $d.NoLmHash) { 'not set (1, the default)' } else { $d.NoLmHash })) } }
+           Missing = 'Pass'; MissingText = 'Not set by any applying GPO - Windows does not store LAN Manager hashes by default' }
+        @{ Id = 'AD-37'; Pattern = '^(Spooler|Print Spooler)$'; Container = 'System Services'
+           Gpo  = { param($v) if ($v -match '(?i)disabled') { 'Pass' } else { 'Fail' } }
+           Live = { param($d) if (-not $d.SpoolerStatus) { return $null }
+                    $s = if ($d.SpoolerStatus -eq 'Running') { 'Fail' } elseif ($d.SpoolerStart -eq 'Disabled') { 'Pass' } else { 'Warn' }
+                    [pscustomobject]@{ S = $s; T = ('Print Spooler {0}, start type {1}' -f $d.SpoolerStatus.ToLower(), $(if ($d.SpoolerStart) { $d.SpoolerStart } else { 'unknown' })) } }
+           Missing = 'Warn'; MissingText = 'Not disabled by any applying GPO - the Print Spooler runs on domain controllers by default' }
+    )
+
+    foreach ($dx in $dcChecks) {
+        try {
+            $rows = @()
+            foreach ($d in $reached) {
+                $o = & $dx.Live $d
+                if ($null -ne $o) { $rows += [pscustomobject]@{ Dc = $d.Name; S = $o.S; T = $o.T } }
+            }
+            if ($rows.Count -gt 0) {
+                $st = Get-BlWorst @($rows | ForEach-Object { $_.S })
+                $okN = @($rows | Where-Object { $_.S -eq 'Pass' }).Count
+                $note = ''
+                $un = @($live | Where-Object { -not $_.Reached })
+                if ($un.Count -gt 0) { $note = ('Could not reach: {0}.' -f ((@($un | ForEach-Object { $_.Name })) -join ', ')) }
+                & $set $dx.Id $st ('{0} of {1} domain controller(s) meet it' -f $okN, $rows.Count) @($rows | Where-Object { $_.S -ne 'Pass' } | ForEach-Object { '{0} - {1}' -f $_.Dc, $_.T }) 'Domain controllers (live)' $note
+                continue
+            }
+            $hits = @(Get-BlGpoHits -Records $Records -NamePattern $dx.Pattern -ContainerPattern $dx.Container)
+            $gpoNote = 'Read from Group Policy. Run with -ScanDomainControllers to confirm the value each domain controller is actually using.'
+            if ($hits.Count -eq 0) { & $set $dx.Id $dx.Missing $dx.MissingText @() 'Group Policy' $gpoNote; continue }
+            $sts = @($hits | ForEach-Object { & $dx.Gpo $_.Value })
+            $cur = (@($hits | ForEach-Object { '{0} ({1})' -f $_.Value, $_.Gpo }) | Select-Object -Unique) -join '; '
+            $bad = @()
+            for ($i = 0; $i -lt $hits.Count; $i++) { if ($sts[$i] -ne 'Pass') { $bad += ('{0} - {1}' -f $hits[$i].Gpo, $hits[$i].Value) } }
+            & $set $dx.Id (Get-BlWorst $sts) $cur $bad 'Group Policy' $gpoNote
+        }
+        catch { & $miss $dx.Id $_ }
+    }
+
+    try {
+        if ($dcs.Count -eq 0) { & $set 'AD-38' 'NotChecked' 'No domain controller computer accounts were found' }
+        else {
+            $x = @(); $sts = @()
+            foreach ($d in $dcs) {
+                $s = Get-BlOsSupport $d.Os
+                if ($s.State -eq 'Unsupported') { $sts += 'Fail'; $x += ('{0} - {1}: {2}' -f $d.Name, $d.Os, $s.Note) }
+                elseif ($s.State -eq 'EndingSoon') { $sts += 'Warn'; $x += ('{0} - {1}: {2}' -f $d.Name, $d.Os, $s.Note) }
+                else { $sts += 'Pass' }
+            }
+            & $set 'AD-38' (Get-BlWorst $sts) ((@($dcs | Group-Object Os | Sort-Object Name | ForEach-Object { '{0} x{1}' -f $(if ($_.Name) { $_.Name } else { 'unknown' }), $_.Count })) -join '; ') $x
+        }
+    }
+    catch { & $miss 'AD-38' $_ }
+
+    # ------------------------------------------------------ platform support --
+    try {
+        $act = @($comps | Where-Object { $_.Active -and -not $_.IsDc })
+        $un = @(); $soon = @()
+        foreach ($c in $act) {
+            $s = Get-BlOsSupport $c.Os
+            if ($s.State -eq 'Unsupported') { $un += ('{0} - {1}: {2}' -f $c.Name, $c.Os, $s.Note) }
+            elseif ($s.State -eq 'EndingSoon') { $soon += ('{0} - {1}: {2}' -f $c.Name, $c.Os, $s.Note) }
+        }
+        $st = if ($un.Count -gt 0) { 'Fail' } elseif ($soon.Count -gt 0) { 'Warn' } else { 'Pass' }
+        & $set 'AD-39' $st ('{0} unsupported and {1} nearing end of support, of {2} computer(s) active in the last {3} days' -f $un.Count, $soon.Count, $act.Count, $ActiveDays) (@($un) + @($soon))
+    }
+    catch { & $miss 'AD-39' $_ }
+
+    # --------------------------------------------- resilience and monitoring --
+    try {
+        $md = Get-BlBase -Dn $script:DomainDn -Props @('msds-replattributemetadata')
+        $last = $null
+        foreach ($v in @(Get-LdapVals $md 'msds-replattributemetadata')) {
+            if ($v -match '<pszAttributeName>dSASignature</pszAttributeName>' -and $v -match '<ftimeLastOriginatingChange>([^<]+)</ftimeLastOriginatingChange>') {
+                try { $last = [datetime]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture) } catch { }
+            }
+        }
+        if ($null -eq $last -or $last.Year -le 1601) { & $set 'AD-40' 'Fail' 'No Active Directory backup has ever been recorded' @() 'Directory (replication metadata)' 'Read from the backup marker Active Directory updates when a backup uses its VSS writer. Backups that bypass the writer are not recorded here.' }
+        else {
+            $age = [int][math]::Floor(($now - $last).TotalDays)
+            $st = if ($age -le $script:BaselineBackupMaxDays) { 'Pass' } elseif ($age -le 30) { 'Warn' } else { 'Fail' }
+            & $set 'AD-40' $st ('Last backup {0} ({1} days ago)' -f $last.ToString('yyyy-MM-dd'), $age) @() 'Directory (replication metadata)' 'Read from the backup marker Active Directory updates when a backup uses its VSS writer.'
+        }
+    }
+    catch { & $miss 'AD-40' $_ }
+    try {
+        $hits = @($Focus['audit'] | Where-Object { $_.Applying })
+        $g = @($hits | Select-Object -ExpandProperty Gpo -Unique)
+        & $set 'AD-41' $(if ($hits.Count -gt 0) { 'Pass' } else { 'Fail' }) $(if ($hits.Count -gt 0) { ('{0} setting(s) from {1}' -f $hits.Count, ($g -join ', ')) } else { 'No applying GPO configures audit policy' }) @() 'Group Policy' 'Detail is in focus area C.'
+    }
+    catch { & $miss 'AD-41' $_ }
+
+    return [pscustomobject]@{
+        Results  = @($res.Values)
+        Dcs      = @($dcs | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Os = $_.Os } })
+        Live     = $live
+        LiveScan = [bool]$ScanDcs
+    }
+}
+
+# ------------------------------------------------------------ run it -------
+
+$baseline = [pscustomobject]@{ Checked = $false; Error = ''; Results = @(); Score = $null; Areas = @(); Dcs = @(); Live = @(); LiveScan = $false }
+if ($SkipBaseline) { $baseline.Error = 'Skipped - the report was run with -SkipBaseline.' }
+elseif (-not $adAvailable) { $baseline.Error = $script:AdSkipReason }
+else {
+    Write-Step 'Running the AD security baseline'
+    try {
+        if (Initialize-BlContext) {
+            $blOut = Invoke-AdBaseline -Records $records -Psos $psos -Cleanup $cleanup -Focus $focus -ActiveDays $StaleComputerDays -StaleDays $StaleUserDays -ScanDcs:$ScanDomainControllers
+            $baseline.Results  = @($blOut.Results)
+            $baseline.Dcs      = @($blOut.Dcs)
+            $baseline.Live     = @($blOut.Live)
+            $baseline.LiveScan = $blOut.LiveScan
+            $baseline.Checked  = $true
+        }
+        else { $baseline.Error = ('LDAP could not be reached, so the baseline was not run. {0}' -f $(if (Get-Variable -Name 'LdapError' -Scope Script -ErrorAction SilentlyContinue) { $script:LdapError } else { '' })) }
+    }
+    catch {
+        $baseline.Error = ('The baseline did not complete: {0}' -f $_.Exception.Message)
+        Write-Warn $baseline.Error
+    }
+}
+if ($baseline.Checked) {
+    $baseline.Score = Get-BlScore $baseline.Results
+    $baseline.Areas = @(foreach ($ar in $script:BaselineAreas) {
+        $rs = @($baseline.Results | Where-Object { $_.Area -eq $ar.Name })
+        $sc = Get-BlScore $rs
+        [pscustomobject]@{ Name = $ar.Name; Csf = $ar.Csf; Plain = $ar.Plain; Score = $sc.Score; Passed = $sc.Passed; Scored = $sc.Scored
+                           Failed = $sc.Failed; Warned = $sc.Warned; Results = $rs }
+    })
+    Write-Step ('Baseline score: {0}% ({1} of {2} scored checks pass)' -f $baseline.Score.Score, $baseline.Score.Passed, $baseline.Score.Scored)
+}
+
 # ------------------------------------------------------------ html builder --
 
 Write-Step 'Building master report'
@@ -2797,6 +3963,18 @@ table.grid tr:last-child td{border-bottom:none}
 .appendix th{text-align:left;padding:8px 10px;background:var(--chip);color:var(--mut);border-bottom:1px solid var(--line)}
 .appendix td{padding:6px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 footer{color:var(--mut);font-size:12px;padding:24px 0 0;text-align:center}
+
+/* ---- security baseline ---- */
+.blhero{display:flex;flex-wrap:wrap;gap:14px;align-items:stretch;margin:14px 0 6px}
+.blscore{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 18px;min-width:230px}
+.blscore b{display:block;font-size:34px;line-height:1.1}
+.blscore span{color:var(--mut);font-size:12px}
+#view-baseline td.Pass{color:var(--ok);font-weight:700} #view-baseline td.Fail{color:var(--bad);font-weight:700} #view-baseline td.Warn{color:var(--warn);font-weight:700}
+#view-baseline td.Info,#view-baseline td.NotChecked{color:var(--mut);font-weight:700}
+#view-baseline details.obj{margin-top:4px}
+#view-baseline details.obj summary{cursor:pointer;color:var(--accent);font-size:11.5px}
+#view-baseline details.obj ul{margin:4px 0 0;padding-left:16px;font-size:11.5px;font-family:Consolas,"Cascadia Mono",monospace;max-height:260px;overflow:auto}
+.ref{font-size:11px;color:var(--mut);line-height:1.45;min-width:170px}
 '@
 
 $js = @'
@@ -3326,6 +4504,9 @@ A ("<div class='brand'>{0}<small>Active Directory review<br>{1}<br>{2}</small></
 
 A '<div class="grouplbl">Audit</div>'
 A ("<a class='nav on' data-view='focus' href='#'>Focus areas (A&ndash;F)<span class='n'>{0}</span></a>" -f $script:FocusAreas.Count)
+$blNav = '&ndash;'
+if ($baseline.Checked -and $null -ne $baseline.Score.Score) { $blNav = ('{0}%' -f $baseline.Score.Score) }
+A ("<a class='nav' data-view='baseline' href='#'>Security baseline<span class='n'>{0}</span></a>" -f $blNav)
 if (-not $SkipPrivilegedGroups) {
     $privTotal = '&ndash;'
     if ($privGroups.Count -gt 0) {
@@ -3763,6 +4944,86 @@ else {
 }
 A '</section>'
 
+# ================================================= VIEW: SECURITY BASELINE =
+A '<section class="view" id="view-baseline">'
+A '<h1>AD security baseline</h1>'
+A '<div class="sub">Active Directory hardening checks anchored on NIST CSF 2.0 and the CRI Profile. The expected value for each check comes from NIST SP 800-53 Rev 5 and NIST SP 800-63B, and each carries its FFIEC and CIS Controls v8 reference. The score weights High checks 3, Medium 2 and Low 1; a check that needs attention counts half. Informational and not-checked items are left out of the score.</div>'
+
+if (-not $baseline.Checked) {
+    A ("<div class='missing' style='margin-left:0'><b>NOT CHECKED.</b> {0}</div>" -f (HtmlEnc $baseline.Error))
+}
+else {
+    $bs = $baseline.Score
+    $blAll = @($baseline.Results)
+    $blNc  = @($blAll | Where-Object { $_.Status -eq 'NotChecked' }).Count
+    $blInf = @($blAll | Where-Object { $_.Status -eq 'Info' }).Count
+
+    A '<div class="blhero">'
+    A ("<div class='blscore'><b style='color:{1}'>{0}</b><span>Baseline score &ndash; {2} of {3} scored checks pass</span><div class='meter' style='max-width:none'><i style='width:{4}%;background:{1}'></i></div></div>" -f `
+        $(if ($null -ne $bs.Score) { '{0}%' -f $bs.Score } else { '&ndash;' }), (Get-BlScoreColor $bs.Score), $bs.Passed, $bs.Scored, $(if ($null -ne $bs.Score) { $bs.Score } else { 0 }))
+    A '<div class="stats" style="margin:0">'
+    A ("<div class='stat'><b style='color:var(--ok)'>{0}</b><span>Pass</span></div>" -f $bs.Passed)
+    A ("<div class='stat'><b style='color:var(--warn)'>{0}</b><span>Need attention</span></div>" -f $bs.Warned)
+    A ("<div class='stat'><b style='color:var(--bad)'>{0}</b><span>Fail</span></div>" -f $bs.Failed)
+    A ("<div class='stat'><b>{0}</b><span>Informational</span></div>" -f $blInf)
+    A ("<div class='stat'><b style='color:{1}'>{0}</b><span>Not checked</span></div>" -f $blNc, $(if ($blNc -gt 0) { 'var(--warn)' } else { 'var(--ink)' }))
+    A '</div></div>'
+
+    A ("<div class='sub' style='margin-top:10px'><b>MFA:</b> {0}.</div>" -f (HtmlEnc (Get-MfaAttestationText)))
+    if ($baseline.LiveScan) {
+        $blReached = @($baseline.Live | Where-Object { $_.Reached })
+        A ("<div class='sub'><b>Domain controllers:</b> settings read live from {0} of {1} domain controller(s).</div>" -f $blReached.Count, @($baseline.Live).Count)
+        foreach ($lv in @($baseline.Live | Where-Object { $_.Error })) {
+            A ("<div class='sub'>&nbsp;&nbsp;{0}: <span class='mut'>{1}</span></div>" -f (HtmlEnc $lv.Name), (HtmlEnc $lv.Error))
+        }
+    }
+    else {
+        A '<div class="sub"><b>Domain controllers:</b> hardening checks were read from Group Policy. Run with <span class="mono">-ScanDomainControllers</span> to read the value each domain controller is actually using.</div>'
+    }
+
+    # ---- by area
+    A '<h2>By area</h2>'
+    A '<table class="grid"><thead><tr><th style="width:24%">Area</th><th style="width:28%">What it covers</th><th style="width:12%">NIST CSF / CRI</th><th style="width:16%">Score</th><th>Open</th></tr></thead><tbody>'
+    foreach ($ar in $baseline.Areas) {
+        $open = @($ar.Results | Where-Object { $_.Status -eq 'Fail' -or $_.Status -eq 'Warn' } | ForEach-Object { HtmlEnc $_.Title })
+        $sc = if ($null -ne $ar.Score) { ("<b style='color:{1}'>{0}%</b> <span class='mut'>({2} of {3} pass)</span><div class='meter'><i style='width:{0}%;background:{1}'></i></div>" -f $ar.Score, (Get-BlScoreColor $ar.Score), $ar.Passed, $ar.Scored) } else { '<span class="mut">Not scored</span>' }
+        A ("<tr><td><b>{0}</b></td><td class='mut'>{1}</td><td class='mono'>{2}</td><td>{3}</td><td style='font-size:12px'>{4}</td></tr>" -f `
+            (HtmlEnc $ar.Name), (HtmlEnc $ar.Plain), (HtmlEnc $ar.Csf), $sc, $(if ($open.Count -gt 0) { $open -join '<br>' } else { '<span class="badge ok">Nothing open</span>' }))
+    }
+    A '</tbody></table>'
+
+    # ---- every check
+    A '<h2>Every check</h2>'
+    A '<div class="tblbar"><input type="search" class="tblq" data-target="#tbl-bl" placeholder="Filter checks, accounts or references...">'
+    A '<label style="color:var(--mut);display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" class="tblf" data-filter-target="#tbl-bl" data-attr="open" data-val="1"> Only checks that fail or need attention</label>'
+    A ("<button type='button' class='btnCsv noprint' data-table='tbl-bl' data-file='SecurityBaseline-{0}-{1}.csv'>Export this view to CSV</button>" -f `
+        ($Domain -replace '[^\w\.\-]', '_'), (Get-Date -Format 'yyyyMMdd'))
+    A '<button type="button" class="btnPrint noprint">Print this view</button></div>'
+    A '<table class="tbl" id="tbl-bl"><tr><th>ID</th><th>Check</th><th>Severity</th><th>Status</th><th>Found</th><th>Expected</th><th>References</th></tr>'
+    $sevRank = @{ 'High' = 1; 'Medium' = 2; 'Low' = 3 }
+    $stRank  = @{ 'Fail' = 1; 'Warn' = 2; 'NotChecked' = 3; 'Info' = 4; 'Pass' = 5 }
+    foreach ($r in $blAll) {
+        $objs = @($r.Objects)
+        $found = HtmlEnc $r.Current
+        if ($objs.Count -gt 0) {
+            $shown = @($objs | Select-Object -First 200 | ForEach-Object { '<li>{0}</li>' -f (HtmlEnc $_) })
+            $more = if ($objs.Count -gt 200) { ("<li class='mut'>and {0} more &ndash; see Baseline.csv</li>" -f ($objs.Count - 200)) } else { '' }
+            $found += ("<details class='obj'><summary>{0} item(s)</summary><ul>{1}{2}</ul></details>" -f $objs.Count, ($shown -join ''), $more)
+        }
+        if ($r.Note) { $found += ("<div class='mut' style='font-size:11px;margin-top:3px'>{0}</div>" -f (HtmlEnc $r.Note)) }
+        $refs = ("<div class='ref'>NIST CSF 2.0 / CRI {0}<br>NIST SP 800-53 {1}<br>CIS Controls v8 {2}<br>{3}</div>" -f (HtmlEnc $r.Csf), (HtmlEnc $r.Sp), (HtmlEnc $r.Cis), (HtmlEnc $r.Ffiec))
+        $key = ('{0} {1} {2} {3} {4} {5} {6}' -f $r.Id, $r.Title, $r.Area, $r.Current, ($objs -join ' '), $r.Csf, $r.Sp)
+        $isOpen = $(if ($r.Status -eq 'Fail' -or $r.Status -eq 'Warn') { '1' } else { '0' })
+        A ("<tr class='row' data-k='{0}' data-open='{1}'><td class='mono' style='white-space:nowrap'>{2}</td><td><b>{3}</b><div class='mut' style='font-size:11.5px'>{4}</div><div class='mut' style='font-size:11px'>{5}</div></td><td data-s='{6}'>{7}</td><td class='{8}' data-s='{9}'>{10}<div class='mut' style='font-size:11px;font-weight:400'>{11}</div></td><td style='min-width:220px'>{12}</td><td style='font-size:12px'>{13}</td><td>{14}</td></tr>" -f `
+            (HtmlEnc $key), $isOpen, (HtmlEnc $r.Id), (HtmlEnc $r.Title), (HtmlEnc $r.Exec), (HtmlEnc $r.Area), `
+            $sevRank[$r.Sev], (HtmlEnc $r.Sev), $r.Status, $stRank[$r.Status], (HtmlEnc (Get-BlStatusText $r.Status)), (HtmlEnc $r.Source), `
+            $found, (HtmlEnc $r.Expected), $refs)
+    }
+    A '</table>'
+    A '<div class="sub" style="margin-top:10px">Each check that fails or needs attention becomes an open item in the committee review, with the recommendation and a change request. The thresholds are set in the security baseline block near the top of the script.</div>'
+}
+A '</section>'
+
 # ==================================================== VIEW: PRIVILEGED =====
 A '<section class="view" id="view-priv">'
 A '<h1>Privileged group membership</h1>'
@@ -3807,7 +5068,10 @@ if ($privGroups.Count -gt 0) {
                 $state = ''
                 if ($m.Enabled -eq $false)        { $state += '<span class="badge bad">Disabled</span> ' }
                 elseif ($m.Enabled -eq $true)     { $state += '<span class="badge ok">Enabled</span> ' }
-                if ($m.PwdNeverExpires -eq $true) { $state += '<span class="badge warn">Password never expires</span>' }
+                if ($m.PwdNeverExpires -eq $true) {
+                    if (Test-MfaCovered $m.Sam) { $state += '<span class="badge ok">Password never expires &middot; MFA attested</span>' }
+                    else { $state += '<span class="badge warn">Password never expires</span>' }
+                }
 
                 $ll = '<td data-s="1000-01-01">never</td>'
                 if ($null -ne $m.LastLogon) {
@@ -4242,6 +5506,17 @@ if (-not $NoCsv) {
                 OU, Description |
             Export-Csv -Path (Join-Path $reportDir 'AllUsers.csv') -NoTypeInformation -Encoding UTF8
     }
+    if ($baseline.Checked) {
+        $baseline.Results |
+            Select-Object Id, Area, @{ n = 'Check'; e = { $_.Title } }, @{ n = 'Severity'; e = { $_.Sev } },
+                @{ n = 'Status'; e = { Get-BlStatusText $_.Status } },
+                @{ n = 'Found'; e = { $_.Current } }, Expected,
+                @{ n = 'Items'; e = { (@($_.Objects) -join '; ') } }, Source, Note,
+                @{ n = 'NistCsf2'; e = { $_.Csf } }, @{ n = 'CriProfile'; e = { $_.Csf } },
+                @{ n = 'NistSp80053'; e = { $_.Sp } }, Ffiec, @{ n = 'CisControlsV8'; e = { $_.Cis } },
+                @{ n = 'Recommendation'; e = { $_.Fix } } |
+            Export-Csv -Path (Join-Path $reportDir 'Baseline.csv') -NoTypeInformation -Encoding UTF8
+    }
     if ($svcReview.Checked -and @($svcReview.Accounts).Count -gt 0) {
         $svcReview.Accounts |
             Select-Object @{ n = 'Account'; e = { $_.Sam } }, Name,
@@ -4338,6 +5613,9 @@ if (-not $SkipCommitteeReport) {
         StaleComputers = $cleanup.StaleComputers.Count
         LogonChecked   = ($null -ne $logonScan)
         LogonRestricted = $(if ($logonScan) { @($logonScan.Rows).Count } else { 0 })
+        BaselineChecked = $baseline.Checked
+        BaselineScore   = $(if ($baseline.Checked) { $baseline.Score.Score } else { $null })
+        Baseline        = $(if ($baseline.Checked) { @($baseline.Results | ForEach-Object { [pscustomobject]@{ i = $_.Id; s = $_.Status } }) } else { @() })
     }
 
     # ------------------------------------ baseline: the state N days ago ----
@@ -4413,6 +5691,8 @@ if (-not $SkipCommitteeReport) {
     $privRows = @()   # privileged group membership movement
     $userRows = @()   # user account movement
     $compRows = @()   # computer account movement
+    $blRows   = @()   # security baseline checks whose result changed
+    $blComparable = $false
 
     # the directional headline list, kept for the summary bullets
     $changes = @()
@@ -4620,6 +5900,32 @@ if (-not $SkipCommitteeReport) {
             }
         }
 
+        # ---- security baseline: checks whose result changed ---------------
+        $prevBl = @(Get-Prop $prev 'Baseline' | Where-Object { $null -ne $_ })
+        $blComparable = ($baseline.Checked -and $prevBl.Count -gt 0)
+        if ($blComparable) {
+            $wasBl = @{}
+            foreach ($o in $prevBl) {
+                $bi = Get-Prop $o 'i'
+                if ($bi) { $wasBl["$bi"] = [string](Get-Prop $o 's') }
+            }
+            $blRank = @{ 'Fail' = 0; 'Warn' = 1; 'Pass' = 2 }
+            foreach ($r in @($baseline.Results)) {
+                if (-not $wasBl.ContainsKey($r.Id)) { continue }
+                $w = $wasBl[$r.Id]
+                if ($w -eq $r.Status) { continue }
+                $blRows += New-Diff 'Baseline' ('{0} {1}' -f $r.Id, $r.Title) 'Result changed' (Get-BlStatusText $w) (Get-BlStatusText $r.Status) $r.Area
+                if ($blRank.ContainsKey($w) -and $blRank.ContainsKey($r.Status)) {
+                    $dir = $(if ($blRank[$r.Status] -gt $blRank[$w]) { 'Better' } else { 'Worse' })
+                    Add-Change $dir ('Security baseline - {0}: {1} -> {2}' -f $r.Title, (Get-BlStatusText $w), (Get-BlStatusText $r.Status))
+                }
+            }
+            $pScore = Get-Prop $prev 'BaselineScore'
+            if ($null -ne $pScore -and $null -ne $baseline.Score.Score -and [int]$pScore -ne $baseline.Score.Score) {
+                Add-Change $(if ($baseline.Score.Score -gt [int]$pScore) { 'Better' } else { 'Worse' }) ('Security baseline score: {0}% -> {1}%' -f $pScore, $baseline.Score.Score)
+            }
+        }
+
         $prevGpos = [int](Get-Prop $prev 'Gpos')
         $prevSetC = [int](Get-Prop $prev 'Settings')
         $prevUnl  = [int](Get-Prop $prev 'Unlinked')
@@ -4631,7 +5937,7 @@ if (-not $SkipCommitteeReport) {
         }
     }
 
-    $allDiffs   = @($setRows) + @($privRows) + @($userRows) + @($compRows)
+    $allDiffs   = @($setRows) + @($privRows) + @($userRows) + @($compRows) + @($blRows)
     $totalDrift = $allDiffs.Count
     $areaChanged = @($areaRows | Where-Object { $_.Change -ne 'No change' }).Count
 
@@ -4644,7 +5950,7 @@ if (-not $SkipCommitteeReport) {
         if ($null -eq $Exhibit -and $RecKey -and $script:RecommendedSettings.ContainsKey($RecKey)) {
             $Exhibit = New-SettingsExhibit -Key $RecKey
         }
-        $script:findings += [pscustomobject]@{ Sev = $Sev; Title = $Title; Detail = $Detail; Ref = $Ref; Rec = $rec; Exhibit = $Exhibit }
+        $script:findings += [pscustomobject]@{ Sev = $Sev; Title = $Title; Detail = $Detail; Ref = $Ref; Rec = $rec; Exhibit = $Exhibit; RecKey = $RecKey }
     }
 
     # ---- exhibits: current vs recommended, or the list of accounts to act on
@@ -4771,16 +6077,17 @@ if (-not $SkipCommitteeReport) {
 
     foreach ($pg in $privGroups) {
         if ($pg.Error) { continue }
-        $pne = @(@($pg.Members) | Where-Object { $_.PwdNeverExpires })
+        # never-expiring passwords meet the standard where MFA covers the account
+        $pne = @(@($pg.Members) | Where-Object { $_.PwdNeverExpires -and -not (Test-MfaCovered $_.Sam) })
         if ($pne.Count -gt 0) {
-            Add-Finding 'Medium' ("{0}: {1} member(s) with non-expiring passwords" -f $pg.Label, $pne.Count) `
-                ((($pne | ForEach-Object { $_.Sam }) -join ', ')) `
+            Add-Finding 'Medium' ("{0}: {1} member(s) with non-expiring passwords and no attested MFA" -f $pg.Label, $pne.Count) `
+                ('Passwords that never expire are acceptable where MFA protects the account, but MFA has not been attested for: {0}' -f (($pne | ForEach-Object { $_.Sam }) -join ', ')) `
                 $script:ControlMap['privileged'] 'priv-pne' `
                 (New-ListExhibit -Columns @('Account', 'Name', 'Group', 'Password last set', 'Requested action') -Rows @(
                     $pne | ForEach-Object { [pscustomobject]@{ 'Account' = $_.Sam; 'Name' = $_.Name; 'Group' = $pg.Label
                         'Password last set' = (Format-ExDate $_.PwdLastSet)
-                        'Requested action' = 'Clear "Password never expires", or move to a gMSA if a service account' } }) `
-                    -Action 'For each interactive admin account, clear "Password never expires" and have the password changed. For each service account, move it to a group Managed Service Account where the application supports it; otherwise document the exception and rotate the password on a defined schedule.')
+                        'Requested action' = 'Confirm and attest MFA, or set a maximum password age of 365+ days; gMSA if a service account' } }) `
+                    -Action 'For each interactive admin account, confirm MFA is enforced and record it in the MFA attestation, or apply a PSO with a maximum password age of 365 days or longer. For each service account, move it to a group Managed Service Account where the application supports it; otherwise document the exception and rotate the password on a defined schedule.')
         }
     }
 
@@ -4847,6 +6154,36 @@ if (-not $SkipCommitteeReport) {
                     'Last modified' = (Format-ExDate $_.Gpo.ModificationTime)
                     'Requested action' = 'Back up, then delete if obsolete; otherwise document why it is kept' } }) `
                 -Action 'Back up each GPO, then delete those that are obsolete. For any kept deliberately, record the reason in the GPO description.')
+    }
+
+    # ---- the security baseline: one open item per check that fails or needs attention.
+    #      A failing check keeps its severity; one that needs attention drops a level.
+    #      A check that duplicates an item already raised above is not raised again.
+    if ($baseline.Checked) {
+        $sevDown = @{ 'High' = 'Medium'; 'Medium' = 'Low'; 'Low' = '' }
+        foreach ($r in @($baseline.Results | Where-Object { $_.Status -eq 'Fail' -or $_.Status -eq 'Warn' })) {
+            $lk = @("$($r.Linked)" -split '\|' | Where-Object { $_ })
+            if ($lk.Count -gt 0 -and @($findings | Where-Object { $lk -contains $_.RecKey }).Count -gt 0) { continue }
+            $sev = $(if ($r.Status -eq 'Fail') { $r.Sev } else { $sevDown[$r.Sev] })
+            if (-not $sev) { continue }
+            $key = 'bl-' + $r.Id
+            $script:Recommendations[$key] = $r.Fix
+            $firstStep = (($r.Fix -split '(?<=\.)\s+')[0])
+            if (@($r.Objects).Count -gt 0) {
+                $ex = New-ListExhibit -Columns @('Item', 'Requested action') -Rows @(
+                    @($r.Objects) | ForEach-Object { [pscustomobject]@{ 'Item' = [string]$_; 'Requested action' = $firstStep } }) -Action $r.Fix
+            }
+            else {
+                $ex = [pscustomobject]@{ Type = 'settings'; Columns = @(); Action = ''; Wording = ''; Standard = $false
+                    Rows = @([pscustomobject]@{ Setting = $r.Title; Current = $r.Current; Recommended = $r.Expected
+                                                Path = $(if ($r.Path) { $r.Path } else { 'See the recommendation' }) }) }
+            }
+            $det = ('{0} Found: {1}.' -f $r.Exec, $r.Current)
+            if ($r.Note) { $det += (' ' + $r.Note) }
+            $det += (' (Security baseline check {0}, {1}.)' -f $r.Id, $r.Area.ToLower())
+            $ttl = ('{0} ({1})' -f $r.Title, $(if ($r.Status -eq 'Fail') { 'fails the baseline' } else { 'needs attention' }))
+            Add-Finding $sev $ttl $det (Get-BlRef $r) $key $ex
+        }
     }
 
     $sevOrder = @{ 'High' = 0; 'Medium' = 1; 'Low' = 2 }
@@ -4966,6 +6303,10 @@ a{color:var(--accent)}
 .oi-f.oi-status{flex:2 1 320px}
 .oi-line{border-bottom:1px solid #9aa4af;min-height:26px;line-height:26px;font-size:13px;outline:none;padding:0 3px}
 .oi-boxes{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;padding-top:4px}
+/* ---- security baseline */
+.bar{height:7px;background:var(--chip);border-radius:3px;overflow:hidden;margin-top:4px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.bar i{display:block;height:100%;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+ul.risk{margin:6px 0 0;padding-left:20px} ul.risk li{margin:7px 0}
 @media print{
   body{font-size:11pt}
   .page{max-width:none;padding:0}
@@ -5013,9 +6354,16 @@ a{color:var(--accent)}
     C ("<div class='tile'><b style='color:var(--hi)'>{0}</b><span>High findings</span></div>" -f $hi)
     C ("<div class='tile'><b style='color:var(--med)'>{0}</b><span>Medium findings</span></div>" -f $med)
     C ("<div class='tile'><b style='color:var(--low)'>{0}</b><span>Low findings</span></div>" -f $low)
+    if ($baseline.Checked -and $null -ne $baseline.Score.Score) {
+        C ("<div class='tile'><b style='color:{1}'>{0}%</b><span>Security baseline score</span></div>" -f $baseline.Score.Score, (Get-BlScoreColor $baseline.Score.Score -Committee))
+    }
     C '</div>'
 
     C '<ul class="sum">'
+    if ($baseline.Checked -and $null -ne $baseline.Score.Score) {
+        C ("<li>The Active Directory security baseline scores <b>{0}%</b>: {1} of {2} scored checks pass, {3} need attention and {4} fail. It is summarised by area below and every check is in the detailed report.</li>" -f `
+            $baseline.Score.Score, $baseline.Score.Passed, $baseline.Score.Scored, $baseline.Score.Warned, $baseline.Score.Failed)
+    }
     $cfgCount = @($script:FocusAreas | Where-Object { $snapFocus[$_.Key].Configured }).Count
     C ("<li>{0} of {1} reviewed control areas are configured by a Group Policy Object that is actively applying.</li>" -f $cfgCount, $script:FocusAreas.Count)
     if ($privGroups.Count -gt 0) {
@@ -5041,6 +6389,42 @@ a{color:var(--accent)}
     else { C ("<li><b>{0} item(s) require management attention</b>, detailed under Open Items below.</li>" -f ($hi + $med)) }
     C '</ul>'
 
+    # ---- the security baseline, for management
+    C '<h2>Active Directory security baseline</h2>'
+    if (-not $baseline.Checked) {
+        C ("<div class='note'>Not checked. {0}</div>" -f (HtmlEnc $baseline.Error))
+    }
+    else {
+        C '<div class="sub">How the directory measures against a hardening baseline anchored on the NIST Cybersecurity Framework 2.0 and the CRI Profile, with each check&rsquo;s expected value taken from NIST SP 800-53 Rev 5 and NIST SP 800-63B. High-severity checks weigh three times a low one; a check that needs attention counts half.</div>'
+        C '<table><tr><th style="width:26%">Area</th><th style="width:34%">What it covers</th><th style="width:12%">CSF / CRI</th><th style="width:28%">Score</th></tr>'
+        foreach ($ar in $baseline.Areas) {
+            $scTxt = if ($null -ne $ar.Score) {
+                ("<b style='color:{1}'>{0}%</b> <span class='sub'>{2} of {3} checks pass</span><div class='bar'><i style='width:{0}%;background:{1}'></i></div>" -f $ar.Score, (Get-BlScoreColor $ar.Score -Committee), $ar.Passed, $ar.Scored)
+            } else { '<span class="sub">Not scored</span>' }
+            C ("<tr><td><b>{0}</b></td><td>{1}</td><td class='mono'>{2}</td><td>{3}</td></tr>" -f (HtmlEnc $ar.Name), (HtmlEnc $ar.Plain), (HtmlEnc $ar.Csf), $scTxt)
+        }
+        C ("<tr><td><b>Overall</b></td><td>All {0} checks</td><td></td><td><b style='color:{2}'>{1}%</b><div class='bar'><i style='width:{1}%;background:{2}'></i></div></td></tr>" -f `
+            @($baseline.Results).Count, $(if ($null -ne $baseline.Score.Score) { $baseline.Score.Score } else { 0 }), (Get-BlScoreColor $baseline.Score.Score -Committee))
+        C '</table>'
+
+        $topRisk = @($baseline.Results | Where-Object { $_.Status -eq 'Fail' } |
+                     Sort-Object @{ e = { @{ 'High' = 0; 'Medium' = 1; 'Low' = 2 }[$_.Sev] } }, Id | Select-Object -First 5)
+        if ($topRisk.Count -gt 0) {
+            C '<h3>Top risks</h3>'
+            C '<ul class="risk">'
+            foreach ($r in $topRisk) {
+                C ("<li><span class='sev {0}'>{0}</span> <b>{1}.</b> {2} <span class='sub'>Found: {3}.</span></li>" -f $r.Sev, (HtmlEnc $r.Title), (HtmlEnc $r.Exec), (HtmlEnc $r.Current))
+            }
+            C '</ul>'
+            C '<div class="sub">Every check that fails or needs attention is an open item below, with a recommendation and a change request.</div>'
+        }
+        else {
+            C '<div class="same-note"><b>No baseline check fails.</b> Items that need attention, if any, are listed under Open Items.</div>'
+        }
+        C ("<div class='note'><b>Multi-factor authentication:</b> {0}. MFA is enforced outside Active Directory, so this report relies on management&rsquo;s attestation rather than reading it.{1}</div>" -f `
+            (HtmlEnc (Get-MfaAttestationText)), $(if ($baseline.LiveScan) { ' Domain controller settings were read live from each domain controller.' } else { ' Domain controller settings were read from Group Policy.' }))
+    }
+
     # ---- configuration drift over the review window
     C ("<h2>Change over the last {0} days</h2>" -f $(if ($prev) { $driftAgeDays } else { $DriftDays }))
 
@@ -5065,6 +6449,7 @@ a{color:var(--accent)}
             $privRows.Count, $(if ($privRows.Count -gt 0) { 'var(--hi)' } else { 'var(--ink)' }))
         C ("<div class='tile'><b>{0}</b><span>User changes</span></div>" -f $userRows.Count)
         C ("<div class='tile'><b>{0}</b><span>Computer changes</span></div>" -f $compRows.Count)
+        C ("<div class='tile'><b>{0}</b><span>Baseline changes</span></div>" -f $blRows.Count)
         C '</div>'
 
         if ($changes.Count -gt 0) {
@@ -5177,6 +6562,24 @@ a{color:var(--accent)}
             }
         }
 
+        # -------------------------------------------- 6. security baseline --
+        C '<h3>6. Security baseline changes</h3>'
+        if (-not $blComparable) {
+            C ("<div class='note'>Not measured. {0}</div>" -f `
+                $(if (-not $baseline.Checked) { 'The security baseline did not run on this review.' }
+                  else { 'The baseline snapshot predates the security baseline. Changes will be reported from the next review onward.' }))
+        }
+        elseif ($blRows.Count -eq 0) {
+            C '<div class="same-note"><b>No change.</b> Every security baseline check has the same result as at the start of this window.</div>'
+        }
+        else {
+            C '<table><tr><th style="width:36%">Check</th><th style="width:24%">Area</th><th style="width:20%">Was</th><th style="width:20%">Now</th></tr>'
+            foreach ($r in $blRows) {
+                C ("<tr><td>{0}</td><td class='sub'>{1}</td><td class='was'>{2}</td><td class='now'>{3}</td></tr>" -f (HtmlEnc $r.Item), (HtmlEnc $r.Detail), (HtmlEnc $r.Was), (HtmlEnc $r.Now))
+            }
+            C '</table>'
+        }
+
         if ($totalDrift -eq 0 -and $areaChanged -eq 0) {
             C ("<div class='same-note' style='margin-top:14px'><b>No configuration drift detected.</b> Every item reviewed above is unchanged from {0}.</div>" -f `
                 $prevWhen.ToString('MMMM d, yyyy'))
@@ -5204,6 +6607,10 @@ a{color:var(--accent)}
         $(if ($null -ne $logonScan) { '<span class="st ok">Reviewed</span>' } else { '<span class="st no">Not checked</span>' }),
         $(if ($null -ne $logonScan) { 'logonHours, logonWorkstations, account expiry' } else { '<span class="sub">Not collected</span>' }),
         (Format-Ref $script:ControlMap['logon']))
+    C ("<tr><td><b>J.</b> Active Directory security baseline</td><td>{0}</td><td>{1}</td><td>{2}</td></tr>" -f `
+        $(if ($baseline.Checked) { '<span class="st ok">Reviewed</span>' } else { '<span class="st no">Not checked</span>' }),
+        $(if ($baseline.Checked) { ('{0} checks; {1} pass, {2} need attention, {3} fail' -f @($baseline.Results).Count, $baseline.Score.Passed, $baseline.Score.Warned, $baseline.Score.Failed) } else { '<span class="sub">Not collected</span>' }),
+        (Format-Ref 'FFIEC IS II.C.7 User Security Controls; II.C.2 Technology Design | NIST CSF 2.0 PR.AA, PR.PS, PR.DS, DE.CM | CRI Profile PR.AA, PR.PS, PR.DS, DE.CM | NIST SP 800-53 Rev 5 AC, IA, CM, SC, SI, CP, AU families | CIS Controls v8 2, 3, 4, 5, 6, 8, 11'))
 
     C '</table>'
     C '<div class="note"><b>On the references:</b> FFIEC citations are to the current IT Examination Handbook booklets. NIST CSF 2.0 gives the Function and Category. CRI Profile references are to the Cyber Risk Institute Profile v2.x at the <i>Category</i> level; the Profile identifies individual requirements as diagnostic statements in the form <span class="mono">FUNCTION.CATEGORY-##.##</span>, so if your institution reports against specific diagnostic statements, add those numbers from your licensed Profile workbook. CIS Controls v8 safeguards are included for institutions whose hardening standard is the Center for Internet Security Benchmarks. These are the default mappings shipped with the script and are a starting point &ndash; confirm them against your institution&rsquo;s own control set and your examiner&rsquo;s expectations. They are defined in one place at the top of the script ($script:ControlMap) and can be edited to match your house citations. Framework names are used for mapping and identification only; no endorsement, certification or affiliation is implied.</div>'
@@ -5430,6 +6837,7 @@ function exCopy(btn){
                 Select-Object @{ n = 'Category'; e = {
                         if ($_.Scope -eq 'User') { 'User account' }
                         elseif ($_.Scope -eq 'Computer') { 'Computer account' }
+                        elseif ($_.Scope -eq 'Baseline') { 'Security baseline' }
                         elseif ($script:AreaTitle.ContainsKey($_.Scope)) { ('GPO setting - ' + $script:AreaTitle[$_.Scope]) }
                         else { 'Privileged group' } } },
                     @{ n = 'Scope'; e = { $_.Scope } }, Item, Change, Was, Now,
