@@ -151,6 +151,7 @@ C:\GPOReports\AD-Report-corp.yourbank.local-20261024\
     AllUsers.csv                                       <- the full user inventory
     PrivilegedGroups.csv  ServiceAccounts.csv
     Baseline.csv                                       <- every security baseline check and result
+    FrameworkAnalysis.csv                              <- every framework reference and the checks behind it
     LogonRestrictions.csv  Cleanup-*.csv
     Drift-Changes.csv                                  <- every change in the window
     ad-snapshot.json                                   <- state for the next run's comparison
@@ -204,6 +205,18 @@ of the script; the reports label it *management-attested*. Thresholds are set in
 
 Domain controller settings are read from Group Policy by default. Add `-ScanDomainControllers` to read
 the value each domain controller is actually using (remote registry and service status, read-only).
+
+### Framework analysis
+
+The same results turned around by framework, for the auditor or examiner who asks "show me PR.AA-05"
+or "how do you meet AC-6". The *Framework analysis* view in the detailed review has one table each for
+**NIST CSF 2.0 / CRI Profile** (by subcategory), **NIST SP 800-53 Rev 5** (by control, with
+enhancements), the **FFIEC IT Examination Handbook** (by section) and **CIS Controls v8** (by
+safeguard). Each reference shows the checks that evidence it and whether it is *met*, *partly met* or
+*not met*. A CSF function overview states plainly what a directory review covers (Protect in depth,
+parts of Identify and Detect) and what it cannot (Govern, Respond, Recover), with the other reviews in
+the report (focus areas A–F, privileged groups, cleanup, service accounts) shown against their CSF
+categories.
 
 ### Auditor focus areas (A–F)
 
@@ -357,7 +370,7 @@ banner when it runs, and shown in the footer of every report it produces.
 
 | Version | Date | What changed |
 |---|---|---|
-| **3.18.0** | 2026-12-30 | **Current release.** AD security baseline: 41 hardening checks anchored on NIST CSF 2.0 and the CRI Profile, scored by area, with open items and change tracking. MFA attestation, and the password-expiry standard of 365 days or longer. Details below. |
+| **3.18.0** | 2026-12-30 | **Current release.** AD security baseline: 41 hardening checks anchored on NIST CSF 2.0 and the CRI Profile, scored by area, with open items and change tracking, and a framework analysis view. MFA attestation, and the password-expiry standard of 365 days or longer. Details below. |
 | 3.17.0 | 2026-11-04 | A written service account standard: every service account is scored against it, the Service accounts view shows the scorecard and the standard, and the committee review gains an open item and change request per account that falls short. Details below. |
 | 3.16.0 | 2026-11-04 | Accounts whose logon hours deny every hour are tagged *Can never sign in* across the logon, service-account and inventory views. Saved schedules that allow every hour are listed as informational instead of being silently skipped. |
 | 3.15.0 | 2026-10-15 | Service account review, complete user inventory, CSV export and print on every view. |
@@ -384,7 +397,11 @@ banner when it runs, and shown in the footer of every report it produces.
 - **`-ScanDomainControllers`** reads SMB signing, LDAP signing and channel binding, the NTLM level, LM
   hash storage and the Print Spooler from each domain controller. **`-SkipBaseline`** turns the
   baseline off.
-- **New CSV:** `Baseline.csv`, every check with its result, items and references.
+- **Framework analysis.** A new view in the detailed review: the baseline results by NIST CSF 2.0 /
+  CRI subcategory, NIST SP 800-53 control, FFIEC section and CIS Controls v8 safeguard, each marked
+  met, partly met or not met, plus a CSF function overview of what the report does and does not cover.
+- **New CSVs:** `Baseline.csv`, every check with its result, items and references, and
+  `FrameworkAnalysis.csv`, every framework reference with its result and checks.
 - **Fix:** in LDAP fallback mode (ADWS unreachable) the cleanup views failed with "Get-LdapVals is not
   recognized". They now run.
 

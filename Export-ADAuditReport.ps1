@@ -18,6 +18,7 @@
       LogonRestrictions.csv                       <- per-user logon limits
       ServiceAccounts.csv                         <- service accounts and their logon restriction
       Baseline.csv                                <- every security baseline check and result
+      FrameworkAnalysis.csv                       <- every framework reference and the checks behind it
       AllUsers.csv                                <- every user account, for the auditor
       Drift-Changes.csv                           <- every change in the drift window
       ad-snapshot.json                            <- state, for the next run's comparison
@@ -26,6 +27,8 @@
       Focus areas       - which GPOs configure each area auditors ask about
       Security baseline - 41 Active Directory hardening checks anchored on
                           NIST CSF 2.0 and the CRI Profile, scored by area
+      Framework analysis- the baseline results turned around by framework:
+                          NIST CSF 2.0 / CRI, SP 800-53, FFIEC, CIS Controls v8
       Privileged groups - Administrators / Domain / Enterprise / Schema Admins
       Logon restrictions- per-user logon hours (7x24 grid), workstations, expiry
       Service accounts  - what looks like a service account, whether it is
@@ -687,7 +690,7 @@ $script:BaselineChecks = @(
         'Without a history, users can put back a password that was previously exposed.' `
         ('Set "Enforce password history" to {0} in the GPO linked at the domain root.' -f $script:BaselinePwdHistory) `
         $script:GpoPathPwd 'pwd')
-    (New-BlCheck 'AD-04' 'Authentication and passwords' 'Account lockout threshold' 'High' 'PR.AA-03' 'AC-7' $script:BlFfiecUser '6.3' `
+    (New-BlCheck 'AD-04' 'Authentication and passwords' 'Account lockout threshold' 'High' 'PR.AA-03' 'AC-7' $script:BlFfiecUser '4.1' `
         ('Lock after 1 to {0} invalid attempts' -f $script:BaselineLockoutMax) `
         'Without lockout, an attacker can guess passwords without limit.' `
         $script:Recommendations['lockout'] `
@@ -919,6 +922,90 @@ $script:ExtRootMap = @{
 # ------------------------------------------------------- auditor focus ------
 # Each area is matched (case-insensitively) against "<container> | <setting> | <value>"
 # of every configured setting found in every GPO.
+# ---------------------------------------------------- framework analysis ----
+# Names printed in the Framework analysis view. The mapping itself lives on each
+# baseline check (above) and in $script:ControlMap; these only label it. NIST
+# texts are public domain. CIS Controls titles are cited for identification.
+$script:FwCsfFunctions = [ordered]@{
+    'GV' = @{ Name = 'Govern';   Note = 'Governance is evidenced mainly by board-approved policy, risk management and oversight records, not by a directory scan.' }
+    'ID' = @{ Name = 'Identify'; Note = 'This report supplies the account and computer inventory. Risk assessment is evidenced separately.' }
+    'PR' = @{ Name = 'Protect';  Note = 'The main focus of this report.' }
+    'DE' = @{ Name = 'Detect';   Note = 'This report checks that audit logging is configured. Whether the logs are reviewed is evidenced by the log review procedure and SIEM records.' }
+    'RS' = @{ Name = 'Respond';  Note = 'Not assessed by a directory scan. Evidenced by the incident response plan and its testing.' }
+    'RC' = @{ Name = 'Recover';  Note = 'Not assessed by a directory scan. Evidenced by recovery plans and test results. Backup age is checked under Protect (PR.DS-11).' }
+}
+$script:FwCsfCategories = @{
+    'GV.OC' = 'Organizational Context'; 'GV.RM' = 'Risk Management Strategy'; 'GV.RR' = 'Roles, Responsibilities, and Authorities'
+    'GV.PO' = 'Policy'; 'GV.OV' = 'Oversight'; 'GV.SC' = 'Cybersecurity Supply Chain Risk Management'
+    'ID.AM' = 'Asset Management'; 'ID.RA' = 'Risk Assessment'; 'ID.IM' = 'Improvement'
+    'PR.AA' = 'Identity Management, Authentication, and Access Control'; 'PR.AT' = 'Awareness and Training'
+    'PR.DS' = 'Data Security'; 'PR.PS' = 'Platform Security'; 'PR.IR' = 'Technology Infrastructure Resilience'
+    'DE.CM' = 'Continuous Monitoring'; 'DE.AE' = 'Adverse Event Analysis'
+    'RS.MA' = 'Incident Management'; 'RS.AN' = 'Incident Analysis'; 'RS.CO' = 'Incident Response Reporting and Communication'; 'RS.MI' = 'Incident Mitigation'
+    'RC.RP' = 'Incident Recovery Plan Execution'; 'RC.CO' = 'Incident Recovery Communication'
+}
+$script:FwCsfSubcategories = @{
+    'PR.AA-01' = 'Identities and credentials for authorized users, services, and hardware are managed by the organization'
+    'PR.AA-02' = 'Identities are proofed and bound to credentials based on the context of interactions'
+    'PR.AA-03' = 'Users, services, and hardware are authenticated'
+    'PR.AA-04' = 'Identity assertions are protected, conveyed, and verified'
+    'PR.AA-05' = 'Access permissions, entitlements, and authorizations are defined in a policy, managed, enforced, and reviewed, and incorporate the principles of least privilege and separation of duties'
+    'PR.AA-06' = 'Physical access to assets is managed, monitored, and enforced commensurate with risk'
+    'PR.DS-01' = 'The confidentiality, integrity, and availability of data-at-rest are protected'
+    'PR.DS-02' = 'The confidentiality, integrity, and availability of data-in-transit are protected'
+    'PR.DS-10' = 'The confidentiality, integrity, and availability of data-in-use are protected'
+    'PR.DS-11' = 'Backups of data are created, protected, maintained, and tested'
+    'PR.PS-01' = 'Configuration management practices are established and applied'
+    'PR.PS-02' = 'Software is maintained, replaced, and removed commensurate with risk'
+    'PR.PS-03' = 'Hardware is maintained, replaced, and removed commensurate with risk'
+    'PR.PS-04' = 'Log records are generated and made available for continuous monitoring'
+    'DE.CM-01' = 'Networks and network services are monitored to find potentially adverse events'
+    'DE.CM-03' = 'Personnel activity and technology usage are monitored to find potentially adverse events'
+    'DE.CM-09' = 'Computing hardware and software, runtime environments, and their data are monitored to find potentially adverse events'
+}
+$script:FwSpFamilies = @{
+    'AC' = 'Access Control'; 'AU' = 'Audit and Accountability'; 'CM' = 'Configuration Management'; 'CP' = 'Contingency Planning'
+    'IA' = 'Identification and Authentication'; 'SA' = 'System and Services Acquisition'; 'SC' = 'System and Communications Protection'
+    'SI' = 'System and Information Integrity'
+}
+$script:FwSpControls = @{
+    'AC-2' = 'Account Management'; 'AC-3' = 'Access Enforcement'; 'AC-6' = 'Least Privilege'; 'AC-7' = 'Unsuccessful Logon Attempts'
+    'AC-20' = 'Use of External Systems'; 'AU-2' = 'Event Logging'; 'AU-12' = 'Audit Record Generation'
+    'CM-5' = 'Access Restrictions for Change'; 'CM-6' = 'Configuration Settings'; 'CM-7' = 'Least Functionality'
+    'CP-9' = 'System Backup'; 'CP-10' = 'System Recovery and Reconstitution'
+    'IA-2' = 'Identification and Authentication (Organizational Users)'; 'IA-5' = 'Authenticator Management'
+    'SA-22' = 'Unsupported System Components'; 'SC-8' = 'Transmission Confidentiality and Integrity'
+    'SC-12' = 'Cryptographic Key Establishment and Management'; 'SC-13' = 'Cryptographic Protection'; 'SC-23' = 'Session Authenticity'
+    'SC-28' = 'Protection of Information at Rest'; 'SI-2' = 'Flaw Remediation'
+}
+$script:FwCisSafeguards = @{
+    '2.2'  = 'Ensure authorized software is currently supported'
+    '3.3'  = 'Configure data access control lists'
+    '3.10' = 'Encrypt sensitive data in transit'
+    '3.11' = 'Encrypt sensitive data at rest'
+    '4.1'  = 'Establish and maintain a secure configuration process'
+    '4.7'  = 'Manage default accounts on enterprise assets and software'
+    '4.8'  = 'Uninstall or disable unnecessary services on enterprise assets and software'
+    '5.2'  = 'Use unique passwords'
+    '5.3'  = 'Disable dormant accounts'
+    '5.4'  = 'Restrict administrator privileges to dedicated administrator accounts'
+    '6.3'  = 'Require MFA for externally-exposed applications'
+    '6.4'  = 'Require MFA for remote network access'
+    '6.5'  = 'Require MFA for administrative access'
+    '6.8'  = 'Define and maintain role-based access control'
+    '8.2'  = 'Collect audit logs'
+    '11.1' = 'Establish and maintain a data recovery process'
+    '11.2' = 'Perform automated backups'
+}
+$script:FwFfiec = @{
+    'FFIEC IS II.C.7 User Security Controls' = 'Information Security booklet: user access, authentication, least privilege and access rights administration'
+    'FFIEC IS II.C.2 Technology Design'      = 'Information Security booklet: security built into the design of systems and networks'
+    'FFIEC IS II.C.15 Logical Security'      = 'Information Security booklet: logical access controls on systems and data'
+    'FFIEC IS II.C Risk Mitigation'          = 'Information Security booklet: controls that mitigate risk, including logging and monitoring'
+    'FFIEC Architecture, Infrastructure and Operations booklet' = 'Secure configuration and operation of infrastructure'
+    'FFIEC Business Continuity Management booklet'              = 'Backup, recovery and resilience of critical systems'
+}
+
 $script:FocusAreas = @(
     [pscustomobject]@{
         Key = 'pwd'; Letter = 'A'; Title = 'Password policy - users and administrators'
@@ -3170,6 +3257,92 @@ function Get-BlScore {
     }
 }
 
+function Get-FwResultLabel {
+    <# Met / Partly met / Not met / Not assessed, from a Get-BlScore result. #>
+    param($Score)
+    if ($Score.Scored -eq 0) { return 'Not assessed' }
+    if ($Score.Passed -eq $Score.Scored) { return 'Met' }
+    if (($Score.Passed + $Score.Warned) -eq 0) { return 'Not met' }
+    return 'Partly met'
+}
+
+function Get-FwRows {
+    <# One row per reference of a framework, with the baseline checks mapped to it. #>
+    param($Results, [ValidateSet('csf', 'sp', 'ffiec', 'cis')][string]$Framework)
+    $map = @{}
+    $enh = @{}
+    foreach ($r in @($Results)) {
+        $refs = @()
+        switch ($Framework) {
+            'csf' { $refs = @("$($r.Csf)" -split ',') }
+            'cis' { $refs = @("$($r.Cis)" -split ',') }
+            'sp' {
+                foreach ($x in @("$($r.Sp)" -split ',')) {
+                    $x = $x.Trim(); if (-not $x) { continue }
+                    $b = ($x -replace '\(.*$', '').Trim()
+                    $refs += $b
+                    if ($x -ne $b) { if (-not $enh.ContainsKey($b)) { $enh[$b] = @() }; if ($enh[$b] -notcontains $x) { $enh[$b] += $x } }
+                }
+            }
+            'ffiec' {
+                foreach ($x in @("$($r.Ffiec)" -split ';')) {
+                    $x = ($x -replace '\s*\(.*$', '').Trim(); if (-not $x) { continue }
+                    if ($x -notmatch '^FFIEC') { $x = 'FFIEC ' + $x }
+                    $refs += $x
+                }
+            }
+        }
+        foreach ($x in ($refs | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)) {
+            if (-not $map.ContainsKey($x)) { $map[$x] = New-Object System.Collections.ArrayList }
+            [void]$map[$x].Add($r)
+        }
+    }
+    $keys = @($map.Keys)
+    switch ($Framework) {
+        'sp'  { $keys = @($keys | Sort-Object @{ e = { ($_ -split '-')[0] } }, @{ e = { [int](($_ -split '-')[1]) } }) }
+        'cis' { $keys = @($keys | Sort-Object @{ e = { try { [version]$_ } catch { [version]'99.0' } } }) }
+        'ffiec' { $keys = @($keys | Sort-Object @{ e = { $_ -notmatch '^FFIEC IS ' } }, @{ e = { $m = [regex]::Match($_, 'II\.C\.(\d+)'); if ($m.Success) { [int]$m.Groups[1].Value } else { 0 } } }, @{ e = { $_ } }) }
+        default { $keys = @($keys | Sort-Object) }
+    }
+    $stRank = @{ 'Fail' = 1; 'Warn' = 2; 'NotChecked' = 3; 'Info' = 4; 'Pass' = 5 }
+    foreach ($k in $keys) {
+        $rs = @($map[$k] | Sort-Object @{ e = { $stRank[$_.Status] } }, Id)
+        $sc = Get-BlScore $rs
+        $name = ''; $group = ''
+        switch ($Framework) {
+            'csf'   { $name = $script:FwCsfSubcategories[$k]; $c = ($k -split '-')[0]; $group = ('{0} {1}' -f $c, $script:FwCsfCategories[$c]) }
+            'sp'    { $name = $script:FwSpControls[$k]; $f = ($k -split '-')[0]; $group = ('{0} {1}' -f $f, $script:FwSpFamilies[$f]) }
+            'cis'   { $name = $script:FwCisSafeguards[$k]; $group = ('Control {0}' -f ($k -split '\.')[0]) }
+            'ffiec' { $name = $script:FwFfiec[$k] }
+        }
+        [pscustomobject]@{
+            Reference = $k; Name = "$name"; Group = $group
+            Enhancements = $(if ($enh.ContainsKey($k)) { @($enh[$k]) } else { @() })
+            Checks = $rs; Score = $sc; Result = (Get-FwResultLabel $sc)
+        }
+    }
+}
+
+function Get-FwSupplementary {
+    <# The report's other reviews, with the NIST CSF categories $script:ControlMap gives them. #>
+    param($Focus, [hashtable]$Reviewed)
+    $out = @()
+    foreach ($fa in $script:FocusAreas) {
+        $on = (@($Focus[$fa.Key] | Where-Object { $_.Applying }).Count -gt 0)
+        $out += [pscustomobject]@{ Key = $fa.Key; Label = ('{0}. {1}' -f $fa.Letter, ($fa.Title -split ' - ')[0]); State = $(if ($on) { 'Configured' } else { 'Not configured' }) }
+    }
+    foreach ($k in $Reviewed.Keys) { $out += [pscustomobject]@{ Key = $k; Label = $Reviewed[$k]; State = 'Reviewed' } }
+    foreach ($o in $out) {
+        $cats = @()
+        if ($script:ControlMap.ContainsKey($o.Key)) {
+            $m = [regex]::Match($script:ControlMap[$o.Key], 'NIST CSF 2\.0 ([^|]+)')
+            if ($m.Success) { $cats = @($m.Groups[1].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Z]{2}\.[A-Z]{2}$' }) }
+        }
+        $o | Add-Member -NotePropertyName Cats -NotePropertyValue $cats
+    }
+    return $out
+}
+
 function Initialize-BlContext {
     <# The baseline reads over LDAP whichever route the rest of the report used. #>
     $have = Get-Variable -Name 'LdapRoot' -Scope Script -ErrorAction SilentlyContinue
@@ -3975,6 +4148,21 @@ footer{color:var(--mut);font-size:12px;padding:24px 0 0;text-align:center}
 #view-baseline details.obj summary{cursor:pointer;color:var(--accent);font-size:11.5px}
 #view-baseline details.obj ul{margin:4px 0 0;padding-left:16px;font-size:11.5px;font-family:Consolas,"Cascadia Mono",monospace;max-height:260px;overflow:auto}
 .ref{font-size:11px;color:var(--mut);line-height:1.45;min-width:170px}
+
+/* ---- framework analysis ---- */
+.fwcards{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0 4px}
+.fwcard{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px;min-width:200px;flex:1}
+.fwcard .fwt{font-weight:700;font-size:13px;margin-bottom:4px}
+.fwcard b{font-size:26px;line-height:1.1}
+.fwcard>span{color:var(--mut);font-size:12px;margin-left:6px}
+.fwsplit{display:flex;gap:10px;font-size:12px;margin-top:6px;font-weight:600}
+.fwsplit .ok{color:var(--ok)} .fwsplit .warn{color:var(--warn)} .fwsplit .bad{color:var(--bad)}
+details.fw{margin:18px 0 0}
+details.fw>summary{cursor:pointer;font-size:16px;padding:6px 0}
+tr.fwgrp td{background:var(--chip);color:var(--mut);font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;padding:5px 10px}
+.fwchk{font-size:12px;margin:1px 0}
+.fwchk .Pass{color:var(--ok);font-weight:700} .fwchk .Fail{color:var(--bad);font-weight:700} .fwchk .Warn{color:var(--warn);font-weight:700}
+.fwchk .Info,.fwchk .NotChecked{color:var(--mut);font-weight:700}
 '@
 
 $js = @'
@@ -4507,6 +4695,7 @@ A ("<a class='nav on' data-view='focus' href='#'>Focus areas (A&ndash;F)<span cl
 $blNav = '&ndash;'
 if ($baseline.Checked -and $null -ne $baseline.Score.Score) { $blNav = ('{0}%' -f $baseline.Score.Score) }
 A ("<a class='nav' data-view='baseline' href='#'>Security baseline<span class='n'>{0}</span></a>" -f $blNav)
+A ("<a class='nav' data-view='fw' href='#'>Framework analysis<span class='n'>{0}</span></a>" -f $(if ($baseline.Checked) { 4 } else { '&ndash;' }))
 if (-not $SkipPrivilegedGroups) {
     $privTotal = '&ndash;'
     if ($privGroups.Count -gt 0) {
@@ -5024,6 +5213,125 @@ else {
 }
 A '</section>'
 
+# ================================================= VIEW: FRAMEWORK ANALYSIS =
+$fwDefs = @(
+    [pscustomobject]@{ Key = 'csf';   Title = 'NIST CSF 2.0 / CRI Profile'; Unit = 'subcategories'; Ref = 'Subcategory'
+        Note = 'The CRI Profile v2 is built on the CSF 2.0 subcategories, so the same rows serve both. If your institution reports against CRI diagnostic statements, map them from your licensed Profile workbook.' }
+    [pscustomobject]@{ Key = 'sp';    Title = 'NIST SP 800-53 Rev 5'; Unit = 'controls'; Ref = 'Control'
+        Note = 'Grouped by base control. Enhancements the checks evidence are listed under the control.' }
+    [pscustomobject]@{ Key = 'ffiec'; Title = 'FFIEC IT Examination Handbook'; Unit = 'sections'; Ref = 'Section'
+        Note = 'Citations are to the current booklets. Edit the FFIEC strings in the security baseline block to match your house citations.' }
+    [pscustomobject]@{ Key = 'cis';   Title = 'CIS Controls v8'; Unit = 'safeguards'; Ref = 'Safeguard'
+        Note = 'Cited by safeguard number for institutions that report against CIS Controls.' }
+)
+$fwData = @{}
+$fwSupp = @()
+if ($baseline.Checked) {
+    foreach ($fd in $fwDefs) { $fwData[$fd.Key] = @(Get-FwRows -Results $baseline.Results -Framework $fd.Key) }
+    $fwReviewed = [ordered]@{}
+    if (-not $SkipPrivilegedGroups) { $fwReviewed['privileged'] = 'Privileged groups' }
+    if (-not $SkipCleanup)          { $fwReviewed['stale']      = 'Account and computer cleanup' }
+    if ($logonScan)                 { $fwReviewed['logon']      = 'Logon restrictions' }
+    if ($svcReview)                 { $fwReviewed['service']    = 'Service accounts' }
+    $fwSupp = @(Get-FwSupplementary -Focus $focus -Reviewed $fwReviewed)
+}
+$fwBadge = @{ 'Met' = 'ok'; 'Partly met' = 'warn'; 'Not met' = 'bad'; 'Not assessed' = '' }
+
+A '<section class="view" id="view-fw">'
+A '<h1>Framework analysis</h1>'
+A '<div class="sub">How this report&rsquo;s results line up against each framework. Every security baseline check carries a NIST CSF 2.0 / CRI subcategory, NIST SP 800-53 controls, an FFIEC citation and CIS Controls v8 safeguards; this view turns the checks around and shows each framework reference with the checks that evidence it. A reference is <b>met</b> when every scored check mapped to it passes, <b>not met</b> when none passes or needs attention, and <b>partly met</b> otherwise. The score uses the same weighting as the security baseline.</div>'
+
+if (-not $baseline.Checked) {
+    A ("<div class='missing' style='margin-left:0'><b>NOT CHECKED.</b> The framework analysis is built from the security baseline, which did not run. {0}</div>" -f (HtmlEnc $baseline.Error))
+}
+else {
+    A '<div class="tblbar">'
+    A ("<button type='button' class='btnCsv noprint' data-table='tbl-fw-all' data-file='FrameworkAnalysis-{0}-{1}.csv'>Export this view to CSV</button>" -f `
+        ($Domain -replace '[^\w\.\-]', '_'), (Get-Date -Format 'yyyyMMdd'))
+    A '<button type="button" class="btnPrint noprint">Print this view</button></div>'
+
+    # ---- one card per framework
+    A '<div class="fwcards">'
+    foreach ($fd in $fwDefs) {
+        $rows = @($fwData[$fd.Key])
+        $met = @($rows | Where-Object { $_.Result -eq 'Met' }).Count
+        $part = @($rows | Where-Object { $_.Result -eq 'Partly met' }).Count
+        $not = @($rows | Where-Object { $_.Result -eq 'Not met' }).Count
+        A ("<div class='fwcard'><div class='fwt'>{0}</div><b>{1}</b><span>{2} assessed</span><div class='fwsplit'><span class='ok'>{3} met</span><span class='warn'>{4} partly met</span><span class='bad'>{5} not met</span></div></div>" -f `
+            (HtmlEnc $fd.Title), $rows.Count, $fd.Unit, $met, $part, $not)
+    }
+    A '</div>'
+
+    # ---- CSF functions: what a directory scan can and cannot evidence
+    A '<h2>NIST CSF 2.0 functions &ndash; what this report covers</h2>'
+    A '<div class="sub">A directory review evidences the Protect function in depth and parts of Identify and Detect. Govern, Respond and Recover are evidenced by documents and testing, so they are shown here as outside the scope of this report rather than left blank.</div>'
+    A '<table class="grid"><thead><tr><th style="width:12%">Function</th><th style="width:14%">Coverage</th><th style="width:40%">Categories evidenced in this report</th><th>Notes</th></tr></thead><tbody>'
+    foreach ($fn in $script:FwCsfFunctions.Keys) {
+        $cats = @{}
+        foreach ($r in @($baseline.Results)) { $c = ("$($r.Csf)" -split '-')[0]; if ($c -like "$fn.*") { $cats[$c] = 1 } }
+        foreach ($s in $fwSupp) { foreach ($c in $s.Cats) { if ($c -like "$fn.*") { $cats[$c] = 1 } } }
+        $lines = @()
+        $hasChecks = $false
+        foreach ($c in ($cats.Keys | Sort-Object)) {
+            $rs = @($baseline.Results | Where-Object { ("$($_.Csf)" -split '-')[0] -eq $c })
+            $bits = @()
+            if ($rs.Count -gt 0) {
+                $sc = Get-BlScore $rs
+                if ($sc.Scored -gt 0) { $hasChecks = $true }
+                $bits += $(if ($null -ne $sc.Score) { ("<b style='color:{0}'>{1}%</b> <span class='mut'>({2} of {3} baseline checks pass)</span>" -f (Get-BlScoreColor $sc.Score), $sc.Score, $sc.Passed, $sc.Scored) } else { "<span class='mut'>{0} baseline check(s), none scored</span>" -f $rs.Count })
+            }
+            $sup = @($fwSupp | Where-Object { $_.Cats -contains $c } | ForEach-Object {
+                $cls = switch ($_.State) { 'Configured' { 'ok' } 'Not configured' { 'bad' } default { '' } }
+                ("{0} <span class='badge {1}'>{2}</span>" -f (HtmlEnc $_.Label), $cls, (HtmlEnc $_.State)) })
+            if ($sup.Count -gt 0) { $bits += ("<div style='font-size:12px;margin-top:2px'>{0}</div>" -f ($sup -join ' &middot; ')) }
+            $lines += ("<div style='margin-bottom:6px'><span class='mono'>{0}</span> {1}<br>{2}</div>" -f (HtmlEnc $c), (HtmlEnc $script:FwCsfCategories[$c]), ($bits -join ''))
+        }
+        $cov = if ($hasChecks) { "<span class='badge ok'>Assessed</span>" } elseif ($cats.Count -gt 0) { "<span class='badge warn'>Partly evidenced</span>" } else { "<span class='badge'>Not assessed</span>" }
+        A ("<tr><td><b>{0}</b> <span class='mono mut'>{1}</span></td><td>{2}</td><td>{3}</td><td class='mut' style='font-size:12.5px'>{4}</td></tr>" -f `
+            (HtmlEnc $script:FwCsfFunctions[$fn].Name), $fn, $cov, $(if ($lines.Count -gt 0) { $lines -join '' } else { '<span class="mut">&ndash;</span>' }), (HtmlEnc $script:FwCsfFunctions[$fn].Note))
+    }
+    A '</tbody></table>'
+
+    # ---- one table per framework
+    $stTxt = @{ 'Pass' = 'Pass'; 'Warn' = 'Needs attention'; 'Fail' = 'Fail'; 'Info' = 'Informational'; 'NotChecked' = 'Not checked' }
+    foreach ($fd in $fwDefs) {
+        $rows = @($fwData[$fd.Key])
+        $met = @($rows | Where-Object { $_.Result -eq 'Met' }).Count
+        A ("<details class='fw' open><summary><b>{0}</b> <span class='mut'>&ndash; {1} {2} assessed, {3} met</span></summary>" -f (HtmlEnc $fd.Title), $rows.Count, $fd.Unit, $met)
+        A ("<div class='sub' style='margin:6px 0 8px'>{0}</div>" -f (HtmlEnc $fd.Note))
+        A ("<table class='grid'><thead><tr><th style='width:13%'>{0}</th><th style='width:30%'>Requirement</th><th style='width:13%'>Result</th><th>Baseline checks</th></tr></thead><tbody>" -f $fd.Ref)
+        $lastGroup = $null
+        foreach ($row in $rows) {
+            if ($row.Group -and $row.Group -ne $lastGroup) {
+                A ("<tr class='fwgrp'><td colspan='4'>{0}</td></tr>" -f (HtmlEnc $row.Group))
+                $lastGroup = $row.Group
+            }
+            $sc = $row.Score
+            $res = ("<span class='badge {0}'>{1}</span>" -f $fwBadge[$row.Result], (HtmlEnc $row.Result))
+            if ($null -ne $sc.Score) { $res += ("<div class='meter' style='margin-top:6px'><i style='width:{0}%;background:{1}'></i></div><span class='mut' style='font-size:11.5px'>{0}% &middot; {2} of {3} pass</span>" -f $sc.Score, (Get-BlScoreColor $sc.Score), $sc.Passed, $sc.Scored) }
+            $req = HtmlEnc $row.Name
+            if (@($row.Enhancements).Count -gt 0) { $req += ("<div class='mut' style='font-size:11.5px;margin-top:3px'>Enhancements: {0}</div>" -f (HtmlEnc (@($row.Enhancements) -join ', '))) }
+            $chk = @($row.Checks | ForEach-Object {
+                ("<div class='fwchk'><span class='mono'>{0}</span> {1} <span class='{2}'>{3}</span></div>" -f (HtmlEnc $_.Id), (HtmlEnc $_.Title), $_.Status, (HtmlEnc $stTxt[$_.Status])) })
+            A ("<tr><td class='mono' style='white-space:nowrap'><b>{0}</b></td><td style='font-size:12.5px'>{1}</td><td>{2}</td><td>{3}</td></tr>" -f (HtmlEnc $row.Reference), $req, $res, ($chk -join ''))
+        }
+        A '</tbody></table></details>'
+    }
+
+    # ---- flat table, hidden, feeding the CSV button
+    A '<table class="tbl" id="tbl-fw-all" style="display:none"><tr><th>Framework</th><th>Reference</th><th>Requirement</th><th>Result</th><th>Score</th><th>Checks</th><th>Pass</th><th>Needs attention</th><th>Fail</th><th>Check IDs</th></tr>'
+    foreach ($fd in $fwDefs) {
+        foreach ($row in @($fwData[$fd.Key])) {
+            A ("<tr class='row' data-k=''><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td><td>{9}</td></tr>" -f `
+                (HtmlEnc $fd.Title), (HtmlEnc $row.Reference), (HtmlEnc $row.Name), (HtmlEnc $row.Result), $(if ($null -ne $row.Score.Score) { $row.Score.Score } else { '' }), `
+                @($row.Checks).Count, $row.Score.Passed, $row.Score.Warned, $row.Score.Failed, (HtmlEnc ((@($row.Checks) | ForEach-Object { '{0} {1}' -f $_.Id, $_.Status }) -join '; ')))
+        }
+    }
+    A '</table>'
+    A '<div class="sub" style="margin-top:10px">The mappings are the defaults shipped with the script and are a starting point &ndash; confirm them against your institution&rsquo;s control set and your examiner&rsquo;s expectations. Each check&rsquo;s references are set on the check in the security baseline block near the top of the script. Framework names are used for mapping and identification only; no endorsement, certification or affiliation is implied.</div>'
+}
+A '</section>'
+
 # ==================================================== VIEW: PRIVILEGED =====
 A '<section class="view" id="view-priv">'
 A '<h1>Privileged group membership</h1>'
@@ -5516,6 +5824,17 @@ if (-not $NoCsv) {
                 @{ n = 'NistSp80053'; e = { $_.Sp } }, Ffiec, @{ n = 'CisControlsV8'; e = { $_.Cis } },
                 @{ n = 'Recommendation'; e = { $_.Fix } } |
             Export-Csv -Path (Join-Path $reportDir 'Baseline.csv') -NoTypeInformation -Encoding UTF8
+        $fwCsv = foreach ($fd in $fwDefs) {
+            foreach ($row in @($fwData[$fd.Key])) {
+                [pscustomobject]@{
+                    Framework = $fd.Title; Reference = $row.Reference; Requirement = $row.Name; Result = $row.Result
+                    Score = $(if ($null -ne $row.Score.Score) { $row.Score.Score } else { '' }); Checks = @($row.Checks).Count
+                    Pass = $row.Score.Passed; NeedsAttention = $row.Score.Warned; Fail = $row.Score.Failed
+                    CheckIds = ((@($row.Checks) | ForEach-Object { '{0} {1}' -f $_.Id, $_.Status }) -join '; ')
+                }
+            }
+        }
+        @($fwCsv) | Export-Csv -Path (Join-Path $reportDir 'FrameworkAnalysis.csv') -NoTypeInformation -Encoding UTF8
     }
     if ($svcReview.Checked -and @($svcReview.Accounts).Count -gt 0) {
         $svcReview.Accounts |
